@@ -197,3 +197,25 @@ Evidence ছাড়া কোনো feature production-এ যাবে না
 Project-এর লক্ষ্য সঠিক প্রমাণিত হওয়া নয়।
 
 Project-এর লক্ষ্য হলো বাস্তব data থেকে শেখা এবং ক্রমাগত উন্নতি করা।
+
+Core Principle #01
+
+Primary trading decisions will be based on the 5-minute timeframe.
+
+The 1-hour timeframe provides market bias.
+
+The 15-minute timeframe validates trend strength.
+
+The 1-minute timeframe is used only for execution refinement and trade management, not as the primary source of trading signals.
+
+Hypothesis 1: Crossover-এর আগে candle low অনেক সময় MA7-এর উপরে উঠতে শুরু করে।
+Hypothesis 2: MA7 ও MA25-এর gap কমতে থাকে।
+Hypothesis 3: MA7-এর উপরে ধারাবাহিক close crossover-এর সম্ভাবনা বাড়ায়।
+
+আমি চাই AI check করুক:
+
+টানা ৩–৪টি candle-এর Low কি MA7-এর উপরে?
+MA7 কি flat না হয়ে উপরের দিকে ঢালু (slope positive)?
+MA7 ও MA25-এর gap কি কমছে?
+
+এই তিনটা একসাথে হলে alert-এর quality অনেক ভালো হবে।
