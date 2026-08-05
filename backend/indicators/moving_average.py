@@ -1,17 +1,14 @@
-import pandas as pd
-
-
 def add_moving_averages(df):
 
-    df["MA7"] = (
+    df["EMA7"] = (
         df["close"]
-        .rolling(window=7)
+        .ewm(span=7, adjust=False)
         .mean()
     )
 
-    df["MA25"] = (
+    df["EMA25"] = (
         df["close"]
-        .rolling(window=25)
+        .ewm(span=25, adjust=False)
         .mean()
     )
 
