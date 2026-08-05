@@ -219,3 +219,7 @@ MA7 কি flat না হয়ে উপরের দিকে ঢালু (slop
 MA7 ও MA25-এর gap কি কমছে?
 
 এই তিনটা একসাথে হলে alert-এর quality অনেক ভালো হবে।
+
+কোনো module কখনো শুধু একটি candle-এর উপর ভিত্তি করে সিদ্ধান্ত নেবে না। প্রতিটি module একটি behaviour window বিশ্লেষণ করবে।
+
+Scanner identifies opportunities. Human makes the trade

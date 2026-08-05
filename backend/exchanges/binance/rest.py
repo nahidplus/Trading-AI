@@ -3,13 +3,13 @@ import requests
 
 class BinanceREST:
 
-    BASE_URL = "https://api.binance.com"
+    BASE_URL = "https://fapi.binance.com"
 
     def __init__(self):
         pass
 
     def get_klines(self, symbol="BTCUSDT", interval="1m", limit=100):
-        endpoint = "/api/v3/klines"
+        endpoint = "/fapi/v1/klines"
 
         params = {
             "symbol": symbol,

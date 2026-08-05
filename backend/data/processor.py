@@ -1,41 +1,82 @@
+print(">>> USING processor.py <<<")
+
 import pandas as pd
 
 
-def klines_to_dataframe(klines):
+class MarketDataProcessor:
 
-    columns = [
-        "timestamp",
+    COLUMNS = [
+        "open_time",
         "open",
         "high",
         "low",
         "close",
         "volume",
         "close_time",
-        "quote_volume",
-        "trades",
-        "taker_buy_base",
-        "taker_buy_quote",
+        "quote_asset_volume",
+        "number_of_trades",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume",
         "ignore"
     ]
 
-    df = pd.DataFrame(
-        klines,
-        columns=columns
-    )
 
-    numeric_columns = [
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume"
-    ]
+    def process(
+        self,
+        raw_candles
+    ):
 
-    df[numeric_columns] = df[numeric_columns].astype(float)
+        df = pd.DataFrame(
+            raw_candles,
+            columns=self.COLUMNS
+        )
 
-    df["timestamp"] = pd.to_datetime(
-        df["timestamp"],
-        unit="ms"
-    )
 
-    return df
+        numeric_columns = [
+
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_asset_volume",
+            "taker_buy_base_volume",
+            "taker_buy_quote_volume"
+
+        ]
+
+
+        for column in numeric_columns:
+
+            df[column] = df[column].astype(float)
+
+
+        integer_columns = [
+
+            "open_time",
+            "close_time",
+            "number_of_trades"
+
+        ]
+
+
+        for column in integer_columns:
+
+         df[column] = df[column].astype("int64")
+
+
+        df = df.sort_values(
+            "open_time"
+        ).reset_index(
+            drop=True
+        )
+
+        df.drop(
+           columns=["ignore"],
+           inplace=True
+        )
+
+        print(df["open_time"].dtype)
+        print(df["open_time"].head())
+        
+        return df
