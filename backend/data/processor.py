@@ -1,5 +1,3 @@
-print(">>> USING processor.py <<<")
-
 import pandas as pd
 
 
@@ -76,7 +74,5 @@ class MarketDataProcessor:
            inplace=True
         )
 
-        print(df["open_time"].dtype)
-        print(df["open_time"].head())
         
         return df

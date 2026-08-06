@@ -97,12 +97,28 @@ class CrossoverPipeline:
         )
 
 
-        return {
-            "status": "SAVED",
-            "direction": cross["direction"],
-            "candles_ago": cross["candles_ago"],
-            "previous_cross_gap": previous_cross_gap,
-            "recent_crosses": recent_count
-        }
+        alert = False
 
+        if timeframe == "1m":
+
+         if cross["candles_ago"] <= 3:
+
+          alert = True
+
+
+        return {
+
+             "status": "SAVED",
+
+             "trend": cross["direction"],
+
+             "candles_ago": cross["candles_ago"],
+
+             "alert": alert,
+
+             "previous_cross_gap": previous_cross_gap,
+
+             "recent_crosses": recent_count
+
+        }
     
