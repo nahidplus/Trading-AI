@@ -1,7 +1,7 @@
 from backend.behaviour.crossover_filter import CrossoverFilter
 from backend.behaviour.crossover_history import CrossoverHistory
 from backend.behaviour.crossover_detector import CrossoverDetector
-
+from backend.config.timeframe_rules import TIMEFRAME_RULES
 from backend.database.crossover_journal import save_crossover_event
 
 
@@ -91,32 +91,35 @@ class CrossoverPipeline:
 
         alert = False
 
-        alert_age = {
-            "1m": 3,
-            "5m": 3,
-            "15m": 2,
-            "1h": 1,
-            "4h": 1
-        }
+        rule = TIMEFRAME_RULES.get(timeframe)
 
-        if timeframe in alert_age:
+        if rule:
 
-            if cross["candles_ago"] <= alert_age[timeframe]:
+            if cross["candles_ago"] <= rule["alert_age"]:
 
                 alert = True
 
+                return {
+
+                    "status": "SAVED",
+
+                    "direction": cross["direction"],
+
+                    "candles_ago": cross["candles_ago"],
+
+                    "alert": alert,
+
+                    "previous_cross_gap": previous_cross_gap,
+
+                    "recent_crosses": recent_count
+
+                }
+
         return {
-
             "status": "SAVED",
-
             "direction": cross["direction"],
-
             "candles_ago": cross["candles_ago"],
-
             "alert": alert,
-
             "previous_cross_gap": previous_cross_gap,
-
             "recent_crosses": recent_count
-
         }
