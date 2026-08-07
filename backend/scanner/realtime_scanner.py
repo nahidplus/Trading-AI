@@ -162,8 +162,6 @@ class RealtimeScanner:
 
                 elif result["status"] == "FILTERED":
 
-                    self.summary.add_filtered()
-
                     self.formatter.filtered(
 
                         timeframe
@@ -171,8 +169,6 @@ class RealtimeScanner:
                     )
 
                 elif result["status"] == "NO_CROSS":
-
-                    self.summary.add_no_cross()
 
                     self.formatter.no_cross(
 
@@ -182,8 +178,6 @@ class RealtimeScanner:
 
                 else:
 
-                    self.summary.add_error()
-
                     self.formatter.error(
 
                         timeframe
@@ -192,9 +186,9 @@ class RealtimeScanner:
 
             print()
 
-            if self.alert_manager.has_alert():
-
-                self.summary.add_alert()
+            self.summary.add_results(
+                results.values()
+            )
 
             print(
 
