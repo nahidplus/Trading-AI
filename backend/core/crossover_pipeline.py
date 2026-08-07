@@ -1,7 +1,8 @@
-from behaviour.crossover_filter import CrossoverFilter
-from behaviour.crossover_history import CrossoverHistory
-from behaviour.crossover_detector import CrossoverDetector
-from database.crossover_journal import save_crossover_event
+from backend.behaviour.crossover_filter import CrossoverFilter
+from backend.behaviour.crossover_history import CrossoverHistory
+from backend.behaviour.crossover_detector import CrossoverDetector
+
+from backend.database.crossover_journal import save_crossover_event
 
 
 class CrossoverPipeline:
@@ -14,7 +15,6 @@ class CrossoverPipeline:
             min_cross_gap=30,
             max_crosses_30m=3
         )
-
 
     def process(
         self,
@@ -30,9 +30,7 @@ class CrossoverPipeline:
             ema25
         )
 
-
         cross = detector.find_latest_cross()
-
 
         if not cross:
 
@@ -40,33 +38,28 @@ class CrossoverPipeline:
                 "status": "NO_CROSS"
             }
 
-
-        # Check previous crossover gap
-        # before adding new event
-
         previous_cross_gap = (
             self.history.get_previous_cross_gap(
                 symbol,
+                timeframe,
                 event_time
             )
         )
-
 
         recent_count = (
             self.history.count_recent_crosses(
                 symbol,
+                timeframe,
                 30,
                 event_time
             )
         )
-
 
         validation = self.filter.validate(
             cross_data=cross,
             previous_cross_gap=previous_cross_gap,
             recent_cross_count=recent_count
         )
-
 
         if not validation["valid"]:
 
@@ -76,16 +69,12 @@ class CrossoverPipeline:
                 "data": validation
             }
 
-
-        # Valid crossover
-        # Add to history only after passing filter
-
         self.history.add_cross(
             symbol,
+            timeframe,
             cross["direction"],
             event_time
         )
-
 
         save_crossover_event(
             symbol=symbol,
@@ -96,29 +85,38 @@ class CrossoverPipeline:
             ema25=ema25[-1]
         )
 
+        # ---------------------------------------
+        # Timeframe Based Alert Logic
+        # ---------------------------------------
 
         alert = False
 
-        if timeframe == "1m":
+        alert_age = {
+            "1m": 3,
+            "5m": 3,
+            "15m": 2,
+            "1h": 1,
+            "4h": 1
+        }
 
-         if cross["candles_ago"] <= 3:
+        if timeframe in alert_age:
 
-          alert = True
+            if cross["candles_ago"] <= alert_age[timeframe]:
 
+                alert = True
 
         return {
 
-             "status": "SAVED",
+            "status": "SAVED",
 
-             "trend": cross["direction"],
+            "direction": cross["direction"],
 
-             "candles_ago": cross["candles_ago"],
+            "candles_ago": cross["candles_ago"],
 
-             "alert": alert,
+            "alert": alert,
 
-             "previous_cross_gap": previous_cross_gap,
+            "previous_cross_gap": previous_cross_gap,
 
-             "recent_crosses": recent_count
+            "recent_crosses": recent_count
 
         }
-    

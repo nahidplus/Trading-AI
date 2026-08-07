@@ -1,145 +1,220 @@
 import time
 
-from exchanges.binance.client import BinanceClient
-from data.processor import MarketDataProcessor
-from indicators.moving_average import add_moving_averages
-from core.crossover_pipeline import CrossoverPipeline
-from config.watchlist_builder import WatchlistBuilder
+from colorama import init
+
+from backend.scanner.pair_processor import PairProcessor
+from backend.scanner.display_formatter import DisplayFormatter
+from backend.scanner.scanner_summary import ScannerSummary
+
+from backend.behaviour.alert_manager import AlertManager
+
+from backend.config.watchlist_builder import WatchlistBuilder
+
+init(autoreset=True)
+
+
+TIMEFRAMES = [
+
+    "1m",
+
+    "5m",
+
+    "15m",
+
+    "1h",
+
+    "4h"
+
+]
 
 
 class RealtimeScanner:
 
+
     def __init__(self):
 
-        self.client = BinanceClient()
-        self.processor = MarketDataProcessor()
-        self.pipeline = CrossoverPipeline()
+        self.processor = PairProcessor()
+
+        self.formatter = DisplayFormatter()
+
+        self.summary = ScannerSummary()
+
+        self.alert_manager = AlertManager()
+
         self.watchlist_builder = WatchlistBuilder()
 
-    def process_pair(self, symbol):
-
-        try:
-
-            raw = self.client.candles(
-                symbol=symbol,
-                interval="1m",
-                limit=100
-            )
-
-            df = self.processor.process(raw)
-
-            df = add_moving_averages(df)
-
-            result = self.pipeline.process(
-                symbol=symbol,
-                timeframe="1m",
-                ema7=df["EMA7"].tolist(),
-                ema25=df["EMA25"].tolist(),
-                event_time=int(time.time() * 1000)
-            )
-
-            return result
-
-        except Exception as e:
-
-            return {
-                "status": "ERROR",
-                "message": str(e)
-            }
 
     def scan(self):
 
-        watchlist = self.watchlist_builder.build()
+        watchlist = (
+
+            self.watchlist_builder.build()
+
+        )
 
         print()
+
         print("=" * 60)
-        print("Realtime EMA Crossover Scanner")
+
+        print(
+
+            "Realtime EMA Multi-Timeframe Scanner"
+
+        )
+
         print("=" * 60)
+
         print()
 
-        print(f"Pairs Loaded : {len(watchlist)}")
+        print(
+
+            f"Pairs Loaded : {len(watchlist)}"
+
+        )
+
         print()
 
-        alert_yes = 0
-        alert_no = 0
-        filtered = 0
-        no_cross = 0
-        errors = 0
+        # ==========================================================
+# PART 2 START
+# ==========================================================
 
         for symbol in watchlist:
 
-            result = self.process_pair(symbol)
+            self.summary.add_pair()
 
-            print("=" * 40)
-            print(symbol)
+            self.alert_manager.reset()
+
+            results = {}
+
+            for timeframe in TIMEFRAMES:
+
+                result = self.processor.process(
+
+                    symbol,
+
+                    timeframe
+
+                )
+
+                results[timeframe] = result
+
+                self.alert_manager.process(
+
+                    timeframe,
+
+                    result
+
+                )
+
+                time.sleep(0.05)
+
+            ticker = self.processor.client.get_symbol_ticker(symbol)
+
+            volume = ticker["volume"]
+
+            price = ticker["price"]
+
+            change = ticker["change"]
+
+            print("=" * 60)
+
+            print(
+
+                self.formatter.pair_title(
+
+                    symbol,
+
+                    volume,
+
+                    price,
+
+                    change
+
+                )
+
+            )
+
+            print("=" * 60)
+
             print()
 
-            status = result["status"]
+            self.formatter.table_header()
 
-            if status == "SAVED":
+            for timeframe in TIMEFRAMES:
 
-                trend = result["trend"]
+                result = results[timeframe]
 
-                arrow = "↑" if trend == "UP" else "↓"
+                if result["status"] == "SAVED":
 
-                print(f"Cross Direction  : {arrow} {trend}")
-                print(f"Cross Age        : {result['candles_ago']} candles")
-                print()
+                    self.formatter.table_row(
 
-                if result["alert"]:
+                        timeframe,
 
-                    alert_yes += 1
-                    print("Alert            : YES")
+                        result["direction"],
+
+                        result["candles_ago"],
+
+                        result["alert"]
+
+                    )
+
+                elif result["status"] == "FILTERED":
+
+                    self.summary.add_filtered()
+
+                    self.formatter.filtered(
+
+                        timeframe
+
+                    )
+
+                elif result["status"] == "NO_CROSS":
+
+                    self.summary.add_no_cross()
+
+                    self.formatter.no_cross(
+
+                        timeframe
+
+                    )
 
                 else:
 
-                    alert_no += 1
-                    print("Alert            : NO")
+                    self.summary.add_error()
 
-            elif status == "FILTERED":
+                    self.formatter.error(
 
-                filtered += 1
+                        timeframe
 
-                print("Status            : FILTERED")
-                print(f"Reason            : {result['reason']}")
+                    )
 
-            elif status == "NO_CROSS":
-
-                no_cross += 1
-
-                print("Status            : NO CROSS")
-
-            else:
-
-                errors += 1
-
-                print("Status            : ERROR")
-                print(result["message"])
-
-            print("=" * 40)
             print()
 
-            time.sleep(0.05)
+            if self.alert_manager.has_alert():
 
-        print("=" * 60)
-        print("SCAN SUMMARY")
-        print("=" * 60)
-        print()
+                self.summary.add_alert()
 
-        print(f"Pairs Scanned : {len(watchlist)}")
-        print(f"Alert YES     : {alert_yes}")
-        print(f"Alert NO      : {alert_no}")
-        print(f"Filtered      : {filtered}")
-        print(f"No Cross      : {no_cross}")
-        print(f"Errors        : {errors}")
+            print(
 
-        print()
-        print("=" * 60)
+                "Alert Trigger : "
+
+                + self.alert_manager.trigger_text()
+
+            )
+
+            print()
+
+# ==========================================================
+# PART 2 END
+# ==========================================================
+
+        self.summary.print()
 
 
 def main():
 
     scanner = RealtimeScanner()
+
     scanner.scan()
 
 

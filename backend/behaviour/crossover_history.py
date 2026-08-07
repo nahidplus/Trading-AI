@@ -7,10 +7,17 @@ class CrossoverHistory:
     def __init__(self):
         self.history = defaultdict(list)
 
+    def _key(
+        self,
+        symbol,
+        timeframe
+    ):
+        return f"{symbol}_{timeframe}"
 
     def add_cross(
         self,
         symbol,
+        timeframe,
         direction,
         timestamp=None
     ):
@@ -18,97 +25,91 @@ class CrossoverHistory:
         if timestamp is None:
             timestamp = int(time.time() * 1000)
 
+        key = self._key(symbol, timeframe)
 
-        self.history[symbol].append(
+        self.history[key].append(
             {
                 "direction": direction,
                 "timestamp": timestamp
             }
         )
 
-
     def get_recent_crosses(
         self,
         symbol,
+        timeframe,
         minutes=30,
         current_time=None
     ):
 
-        if symbol not in self.history:
-            return []
+        key = self._key(symbol, timeframe)
 
+        if key not in self.history:
+            return []
 
         if current_time is None:
             current_time = int(time.time() * 1000)
 
-
         limit = minutes * 60 * 1000
-
 
         recent = []
 
+        for cross in self.history[key]:
 
-        for cross in self.history[symbol]:
-
-            if (
-                current_time - cross["timestamp"]
-                <= limit
-            ):
+            if current_time - cross["timestamp"] <= limit:
                 recent.append(cross)
 
-
         return recent
-
-
 
     def count_recent_crosses(
         self,
         symbol,
+        timeframe,
         minutes=30,
         current_time=None
     ):
 
         return len(
+
             self.get_recent_crosses(
                 symbol,
+                timeframe,
                 minutes,
                 current_time
             )
+
         )
-
-
 
     def get_last_cross(
         self,
-        symbol
+        symbol,
+        timeframe
     ):
 
-        if symbol not in self.history:
+        key = self._key(symbol, timeframe)
+
+        if key not in self.history:
             return None
 
-
-        if len(self.history[symbol]) == 0:
+        if len(self.history[key]) == 0:
             return None
 
-
-        return self.history[symbol][-1]
-
-
+        return self.history[key][-1]
 
     def get_previous_cross_gap(
         self,
         symbol,
+        timeframe,
         current_timestamp
     ):
 
         last_cross = self.get_last_cross(
-            symbol
+            symbol,
+            timeframe
         )
-
 
         if last_cross is None:
             return None
-
 
         gap_ms = (
             current_timestamp
@@ -116,11 +117,6 @@ class CrossoverHistory:
             last_cross["timestamp"]
         )
 
-
-        # 1 minute candle gap
-        gap_candles = (
-            gap_ms // (60 * 1000)
-        )
-
+        gap_candles = gap_ms // (60 * 1000)
 
         return gap_candles

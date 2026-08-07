@@ -105,3 +105,16 @@ class BinanceREST:
         response.raise_for_status()
 
         return response.json()
+
+    def get_24hr_ticker(self, symbol):
+        endpoint = "/fapi/v1/ticker/24hr"
+
+        response = self.session.get(
+            self.BASE_URL + endpoint,
+            params={"symbol": symbol},
+            timeout=10,
+        )
+
+        response.raise_for_status()
+
+        return response.json()

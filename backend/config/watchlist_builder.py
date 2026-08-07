@@ -1,6 +1,6 @@
-from exchanges.binance.client import BinanceClient
+from backend.exchanges.binance.client import BinanceClient
 
-from config.watchlist import (
+from backend.config.watchlist import (
     EXCLUDED_PAIRS,
     EXCLUDED_QUOTES,
     TARGET_SCAN_COUNT,
