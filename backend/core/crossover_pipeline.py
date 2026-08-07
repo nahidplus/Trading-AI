@@ -12,7 +12,7 @@ class CrossoverPipeline:
         self.history = CrossoverHistory()
 
         self.filter = CrossoverFilter(
-            min_cross_gap=30,
+            min_cross_gap=0,
             max_crosses_30m=3
         )
 
@@ -38,6 +38,14 @@ class CrossoverPipeline:
                 "status": "NO_CROSS"
             }
 
+        rule = TIMEFRAME_RULES.get(timeframe)
+
+        if rule is None:
+            return {
+                "status": "ERROR",
+                "message": f"Unsupported timeframe: {timeframe}"
+            }
+
         previous_cross_gap = (
             self.history.get_previous_cross_gap(
                 symbol,
@@ -58,7 +66,8 @@ class CrossoverPipeline:
         validation = self.filter.validate(
             cross_data=cross,
             previous_cross_gap=previous_cross_gap,
-            recent_cross_count=recent_count
+            recent_cross_count=recent_count,
+            min_cross_gap=rule["cross_gap"]
         )
 
         if not validation["valid"]:
@@ -91,29 +100,25 @@ class CrossoverPipeline:
 
         alert = False
 
-        rule = TIMEFRAME_RULES.get(timeframe)
+        if cross["candles_ago"] <= rule["alert_age"]:
 
-        if rule:
+            alert = True
 
-            if cross["candles_ago"] <= rule["alert_age"]:
+            return {
 
-                alert = True
+                "status": "SAVED",
 
-                return {
+                "direction": cross["direction"],
 
-                    "status": "SAVED",
+                "candles_ago": cross["candles_ago"],
 
-                    "direction": cross["direction"],
+                "alert": alert,
 
-                    "candles_ago": cross["candles_ago"],
+                "previous_cross_gap": previous_cross_gap,
 
-                    "alert": alert,
+                "recent_crosses": recent_count
 
-                    "previous_cross_gap": previous_cross_gap,
-
-                    "recent_crosses": recent_count
-
-                }
+            }
 
         return {
             "status": "SAVED",

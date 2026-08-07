@@ -14,7 +14,8 @@ class CrossoverFilter:
         self,
         cross_data,
         previous_cross_gap=None,
-        recent_cross_count=0
+        recent_cross_count=0,
+        min_cross_gap=None
     ):
 
         if not cross_data:
@@ -28,9 +29,15 @@ class CrossoverFilter:
         # Rule 1:
         # Previous crossover too close
 
+        required_gap = (
+            self.min_cross_gap
+            if min_cross_gap is None
+            else min_cross_gap
+        )
+
         if (
             previous_cross_gap is not None
-            and previous_cross_gap < self.min_cross_gap
+            and previous_cross_gap < required_gap
         ):
 
             return {

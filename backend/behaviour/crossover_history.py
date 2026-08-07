@@ -1,6 +1,8 @@
 from collections import defaultdict
 import time
 
+from backend.config.timeframe_rules import TIMEFRAME_RULES
+
 
 class CrossoverHistory:
 
@@ -117,6 +119,13 @@ class CrossoverHistory:
             last_cross["timestamp"]
         )
 
-        gap_candles = gap_ms // (60 * 1000)
+        rule = TIMEFRAME_RULES.get(timeframe)
+
+        if rule is None:
+            raise ValueError(f"Unsupported timeframe: {timeframe}")
+
+        candle_ms = rule["candle_minutes"] * 60 * 1000
+
+        gap_candles = gap_ms // candle_ms
 
         return gap_candles
