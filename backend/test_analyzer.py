@@ -1,26 +1,35 @@
-from exchanges.binance.client import BinanceClient
-from data.processor import klines_to_dataframe
-from indicators.moving_average import add_moving_averages
-from core.analyzer import analyze_market
+import pandas as pd
+import pytest
+
+from backend.core.analyzer import analyze_market
 
 
-client = BinanceClient()
+def market_frame():
+    return pd.DataFrame({
+        "close": [100.0] * 9 + [110.0],
+        "volume": [10.0] * 9 + [20.0],
+        "EMA7": [105.0] * 10,
+        "EMA25": [100.0] * 10,
+    })
 
 
-raw_data = client.candles(
-    "BTCUSDT",
-    "1m",
-    100
-)
+def test_analyzer_accepts_scanner_signal_override():
+    result = analyze_market(
+        market_frame(),
+        signal_override="LONG"
+    )
+
+    assert result["signal"]["signal"] == "LONG"
+    assert result["signal"]["source"] == "scanner"
+    assert result["trend"]["trend"] == "BULLISH"
+    assert result["score"]["score"] == 80
+    assert result["strength"]["status"] == "Moderate"
+    assert result["confirmation"]["confirmed"] is True
 
 
-df = klines_to_dataframe(raw_data)
-
-
-df = add_moving_averages(df)
-
-
-result = analyze_market(df)
-
-
-print(result)
+def test_analyzer_rejects_unknown_signal_override():
+    with pytest.raises(ValueError, match="Unsupported signal override"):
+        analyze_market(
+            market_frame(),
+            signal_override="UP"
+        )

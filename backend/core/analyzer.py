@@ -1,14 +1,30 @@
-from strategies.crossover import detect_crossover
-from strategies.trend import detect_trend
-from strategies.crossover_filter import analyze_crossover_strength
-from strategies.confirmation import check_confirmation
-from scoring.signal_score import calculate_score
+from backend.strategies.crossover import detect_crossover
+from backend.strategies.trend import detect_trend
+from backend.strategies.crossover_filter import analyze_crossover_strength
+from backend.strategies.confirmation import check_confirmation
+from backend.scoring.signal_score import calculate_score
 
 
-def analyze_market(df):
+def analyze_market(df, signal_override=None):
 
     # 1. Detect signal
-    signal_result = detect_crossover(df)
+    if signal_override is None:
+        signal_result = detect_crossover(df)
+    else:
+        if signal_override not in {"LONG", "SHORT", "NONE"}:
+            raise ValueError(
+                f"Unsupported signal override: {signal_override}"
+            )
+
+        current = df.iloc[-1]
+
+        signal_result = {
+            "signal": signal_override,
+            "ma7": current["EMA7"],
+            "ma25": current["EMA25"],
+            "price": current["close"],
+            "source": "scanner"
+        }
 
     signal = signal_result["signal"]
 

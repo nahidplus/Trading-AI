@@ -163,7 +163,9 @@ class RealtimeScanner:
 
                         result["candles_ago"],
 
-                        result["alert"]
+                        result["alert"],
+
+                        result.get("analysis")
 
                     )
 
@@ -171,7 +173,9 @@ class RealtimeScanner:
 
                     self.formatter.filtered(
 
-                        timeframe
+                        timeframe,
+
+                        result.get("analysis")
 
                     )
 
@@ -179,7 +183,9 @@ class RealtimeScanner:
 
                     self.formatter.no_cross(
 
-                        timeframe
+                        timeframe,
+
+                        result.get("analysis")
 
                     )
 
@@ -190,6 +196,18 @@ class RealtimeScanner:
                         timeframe
 
                     )
+
+            print()
+
+            alignment = self._directional_alignment(
+                results
+            )
+
+            print(
+                self.formatter.alignment_text(
+                    alignment
+                )
+            )
 
             print()
 
@@ -225,6 +243,66 @@ class RealtimeScanner:
             and symbol
             and symbol.endswith("USDT")
         ))
+
+    @staticmethod
+    def _directional_alignment(results):
+
+        bullish = []
+        bearish = []
+        sideways = []
+        available = []
+
+        for timeframe in TIMEFRAMES:
+            result = results.get(timeframe, {})
+            analysis = result.get("analysis")
+
+            if not isinstance(analysis, dict):
+                continue
+
+            trend_data = analysis.get("trend") or {}
+            trend = trend_data.get("trend")
+
+            if trend not in {
+                "BULLISH",
+                "BEARISH",
+                "SIDEWAYS",
+                "NEUTRAL"
+            }:
+                continue
+
+            available.append(timeframe)
+
+            if trend == "BULLISH":
+                bullish.append(timeframe)
+            elif trend == "BEARISH":
+                bearish.append(timeframe)
+            else:
+                sideways.append(timeframe)
+
+        if not available:
+            direction = "UNAVAILABLE"
+            aligned = False
+        elif len(bullish) == len(available):
+            direction = "BULLISH"
+            aligned = True
+        elif len(bearish) == len(available):
+            direction = "BEARISH"
+            aligned = True
+        elif len(sideways) == len(available):
+            direction = "SIDEWAYS"
+            aligned = False
+        else:
+            direction = "MIXED"
+            aligned = False
+
+        return {
+            "direction": direction,
+            "aligned": aligned,
+            "bullish_timeframes": bullish,
+            "bearish_timeframes": bearish,
+            "sideways_timeframes": sideways,
+            "available_timeframes": available
+        }
 
 
 def main():

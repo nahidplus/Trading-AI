@@ -106,11 +106,19 @@ class DisplayFormatter:
 
             f"{'Age':<10}"
 
-            f"{'Alert'}"
+            f"{'Alert':<10}"
+
+            f"{'Trend':<12}"
+
+            f"{'Score':<8}"
+
+            f"{'Strength':<12}"
+
+            f"{'Confirm'}"
 
         )
 
-        print("-" * 50)
+        print("-" * 100)
 
 
     def table_row(
@@ -123,9 +131,13 @@ class DisplayFormatter:
 
         age,
 
-        alert
+        alert,
+
+        analysis=None
 
     ):
+
+        fields = self.analysis_fields(analysis)
 
         print(
 
@@ -135,25 +147,40 @@ class DisplayFormatter:
 
             f"{age:<10}"
 
-            f"{self.alert(alert)}"
+            f"{self.alert_column(alert)}"
+
+            f"{fields['trend']:<12}"
+
+            f"{fields['score']:<8}"
+
+            f"{fields['strength']:<12}"
+
+            f"{fields['confirmation']}"
 
         )
+
+    def alert_column(self, alert):
+
+        if alert:
+            return self.alert(alert) + (" " * 7)
+
+        return " " * 10
 
 
     def filtered(
 
         self,
 
-        timeframe
+        timeframe,
+
+        analysis=None
 
     ):
 
-        print(
-
-            f"{timeframe:<15}"
-
-            "FILTERED"
-
+        self.status_row(
+            timeframe,
+            "FILTERED",
+            analysis
         )
 
 
@@ -161,16 +188,16 @@ class DisplayFormatter:
 
         self,
 
-        timeframe
+        timeframe,
+
+        analysis=None
 
     ):
 
-        print(
-
-            f"{timeframe:<15}"
-
-            "NO CROSS"
-
+        self.status_row(
+            timeframe,
+            "NO CROSS",
+            analysis
         )
 
 
@@ -189,3 +216,82 @@ class DisplayFormatter:
             "ERROR"
 
         )
+
+    def status_row(
+
+        self,
+
+        timeframe,
+
+        status,
+
+        analysis=None
+
+    ):
+
+        fields = self.analysis_fields(analysis)
+
+        print(
+
+            f"{timeframe:<15}"
+
+            f"{status:<38}"
+
+            f"{fields['trend']:<12}"
+
+            f"{fields['score']:<8}"
+
+            f"{fields['strength']:<12}"
+
+            f"{fields['confirmation']}"
+
+        )
+
+    @staticmethod
+    def analysis_fields(analysis):
+
+        if not isinstance(analysis, dict):
+            return {
+                "trend": "-",
+                "score": "-",
+                "strength": "-",
+                "confirmation": "-"
+            }
+
+        trend = analysis.get("trend") or {}
+        score = analysis.get("score") or {}
+        strength = analysis.get("strength") or {}
+        confirmation = analysis.get("confirmation") or {}
+
+        return {
+            "trend": trend.get("trend", "-"),
+            "score": score.get("score", "-"),
+            "strength": strength.get("status", "-"),
+            "confirmation": confirmation.get("status", "-")
+        }
+
+    @staticmethod
+    def alignment_text(alignment):
+
+        direction = alignment["direction"]
+
+        if direction == "UNAVAILABLE":
+            return "MTF Alignment : UNAVAILABLE"
+
+        groups = []
+
+        for label, key in (
+            ("Bullish", "bullish_timeframes"),
+            ("Bearish", "bearish_timeframes"),
+            ("Sideways", "sideways_timeframes")
+        ):
+            timeframes = alignment[key]
+
+            if timeframes:
+                groups.append(
+                    f"{label}: {', '.join(timeframes)}"
+                )
+
+        detail = " | ".join(groups)
+
+        return f"MTF Alignment : {direction} | {detail}"
