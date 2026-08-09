@@ -16,14 +16,29 @@ class PublicMarketData:
         self.ticker_movers = ticker_movers or TopMover(client=client)
 
     def get(self, reference_time=None):
+        top_movers = self.get_top_movers(reference_time=reference_time)
+        ticker_rankings = self.get_ticker_rankings()
+
+        return {
+            "top_movers": top_movers,
+            **ticker_rankings,
+        }
+
+    def resolve_top_movers_reference_time(self, reference_time=None):
+        return self.timeframe_movers.resolve_reference_time(reference_time)
+
+    def get_top_movers(self, reference_time=None):
         timeframe_result = self.timeframe_movers.get(
             limit=self.MOVERS_LIMIT,
             reference_time=reference_time,
         )
+
+        return self._timeframe_records(timeframe_result)
+
+    def get_ticker_rankings(self):
         ticker_result = self.ticker_movers.get(limit=self.GAINERS_LIMIT)
 
         return {
-            "top_movers": self._timeframe_records(timeframe_result),
             "top_gainers": self._records(ticker_result, "gainers"),
             "top_losers": self._records(ticker_result, "losers"),
         }

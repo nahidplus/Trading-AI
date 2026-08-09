@@ -63,3 +63,11 @@ Thumbs.db
 
 dist/
 build/
+
+# ===========================
+# Runtime Cache
+# ===========================
+
+backend/cache/*.json
+backend/cache/*.tmp
+backend/cache/*.lock
