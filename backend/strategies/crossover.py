@@ -5,20 +5,20 @@ def detect_crossover(df):
 
     result = {
         "signal": "NONE",
-        "ma7": current["MA7"],
-        "ma25": current["MA25"],
+        "ma7": current["EMA7"],
+        "ma25": current["EMA25"],
         "price": current["close"]
     }
 
     if (
-        previous["MA7"] < previous["MA25"]
-        and current["MA7"] > current["MA25"]
+        previous["EMA7"] < previous["EMA25"]
+        and current["EMA7"] > current["EMA25"]
     ):
         result["signal"] = "LONG"
 
     elif (
-        previous["MA7"] > previous["MA25"]
-        and current["MA7"] < current["MA25"]
+        previous["EMA7"] > previous["EMA25"]
+        and current["EMA7"] < current["EMA25"]
     ):
         result["signal"] = "SHORT"
 

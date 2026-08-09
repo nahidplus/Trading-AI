@@ -6,7 +6,7 @@ from behaviour.consistency import analyze_consistency
 
 data = {
 
-    "MA7": [
+    "EMA7": [
 
         100,
 

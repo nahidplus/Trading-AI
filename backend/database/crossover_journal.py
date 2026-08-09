@@ -1,17 +1,9 @@
-from pathlib import Path
 import sqlite3
 
 from backend.config.paths import TRADES_DB
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
-
-DB = BASE_DIR / "trades.db"
-
-
+# Canonical database path (Phase 2A): all journal writes resolve here.
 DB = TRADES_DB
-
-
-DB = BASE_DIR / "trades.db"
 
 
 def create_crossover_table():
@@ -54,11 +46,11 @@ def create_crossover_table():
 
     )
 
-    """)
+    """    )
 
     conn.commit()
-
     conn.close()
+    return True
 
 
 create_crossover_table()
@@ -85,6 +77,22 @@ def save_crossover_event(
     cursor = conn.cursor()
 
     gap = abs(ema7 - ema25)
+
+    # Idempotence guard (Phase 2B): skip the insert if this event identity
+    # already exists. (symbol, timeframe, event_time) is the intended unique
+    # identity; a UNIQUE index is added in a later phase, this check prevents
+    # duplicate writes in the meantime.
+    exists = cursor.execute(
+        """
+        SELECT 1 FROM crossover_events
+        WHERE symbol = ? AND timeframe = ? AND event_time = ?
+        """,
+        (symbol, timeframe, event_time)
+    ).fetchone()
+
+    if exists:
+        conn.close()
+        return False
 
     cursor.execute(
 
@@ -132,8 +140,8 @@ def save_crossover_event(
 
         )
 
-    )
+        )
 
     conn.commit()
-
     conn.close()
+    return True

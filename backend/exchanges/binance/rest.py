@@ -62,25 +62,27 @@ class BinanceREST:
 
         interval="1m",
 
-        limit=100
+        limit=100,
+        end_time=None
 
     ):
 
         endpoint = "/fapi/v1/klines"
 
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "limit": limit,
+        }
+
+        if end_time is not None:
+            params["endTime"] = end_time
+
         response = self.session.get(
 
             self.BASE_URL + endpoint,
 
-            params={
-
-                "symbol": symbol,
-
-                "interval": interval,
-
-                "limit": limit
-
-            },
+            params=params,
 
             timeout=10
 

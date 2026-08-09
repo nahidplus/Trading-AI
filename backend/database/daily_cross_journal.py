@@ -1,9 +1,9 @@
-from pathlib import Path
 import sqlite3
 
+from backend.config.paths import TRADES_DB
 
-BASE_DIR = Path(__file__).resolve().parent.parent.parent
-DB = BASE_DIR / "trades.db"
+# Canonical database path (Phase 2A): all journal writes resolve here.
+DB = TRADES_DB
 
 
 class DailyCrossJournal:

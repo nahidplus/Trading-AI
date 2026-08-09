@@ -23,21 +23,21 @@ def calculate_score(df, signal):
     # 2. Price confirmation
     if signal == "LONG":
 
-        if current["close"] > current["MA25"]:
+        if current["close"] > current["EMA25"]:
             score += 20
             reasons.append("Price above MA25")
 
 
     elif signal == "SHORT":
 
-        if current["close"] < current["MA25"]:
+        if current["close"] < current["EMA25"]:
             score += 20
             reasons.append("Price below MA25")
 
 
     # 3. MA distance
     ma_difference = abs(
-        current["MA7"] - current["MA25"]
+        current["EMA7"] - current["EMA25"]
     )
 
     if ma_difference > 5:

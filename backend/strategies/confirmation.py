@@ -22,7 +22,7 @@ def check_confirmation(df, signal, required_candles=10):
 
         for _, row in recent.iterrows():
 
-            if row["MA7"] > row["MA25"]:
+            if row["EMA7"] > row["EMA25"]:
                 count += 1
             else:
                 count = 0
@@ -47,7 +47,7 @@ def check_confirmation(df, signal, required_candles=10):
 
         for _, row in recent.iterrows():
 
-            if row["MA7"] < row["MA25"]:
+            if row["EMA7"] < row["EMA25"]:
                 count += 1
             else:
                 count = 0

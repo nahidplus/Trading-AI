@@ -24,8 +24,8 @@ print(
         [
             "timestamp",
             "close",
-            "MA7",
-            "MA25"
+            "EMA7",
+            "EMA25"
         ]
     ].tail(10)
 )

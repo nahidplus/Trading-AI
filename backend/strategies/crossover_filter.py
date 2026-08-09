@@ -19,7 +19,7 @@ def analyze_crossover_strength(df, signal):
     # 1. Price confirmation
     if signal == "LONG":
 
-        if current["close"] > current["MA25"]:
+        if current["close"] > current["EMA25"]:
             strength += 3
             reasons.append(
                 "Price above MA25"
@@ -28,7 +28,7 @@ def analyze_crossover_strength(df, signal):
 
     elif signal == "SHORT":
 
-        if current["close"] < current["MA25"]:
+        if current["close"] < current["EMA25"]:
             strength += 3
             reasons.append(
                 "Price below MA25"
@@ -37,7 +37,7 @@ def analyze_crossover_strength(df, signal):
 
     # 2. MA separation check
     ma_difference = abs(
-        current["MA7"] - current["MA25"]
+        current["EMA7"] - current["EMA25"]
     )
 
 

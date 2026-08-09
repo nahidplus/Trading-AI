@@ -1,8 +1,10 @@
 import sqlite3
 from datetime import datetime
 
+from backend.config.paths import TRADES_DB
 
-DB_NAME = "trades.db"
+# Canonical database path (Phase 2A): absolute path, no CWD dependence.
+DB_NAME = TRADES_DB
 
 
 

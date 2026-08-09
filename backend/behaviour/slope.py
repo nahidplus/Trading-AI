@@ -22,7 +22,7 @@ def calculate_slope(df, lookback=5):
     using the last N candles.
     """
 
-    ma = df["MA7"]
+    ma = df["EMA7"]
 
     if len(ma) < lookback:
         return 0

@@ -27,7 +27,7 @@ def calculate_moves(df, lookback=5):
     Calculate MA7 percentage movements.
     """
 
-    ma = df["MA7"]
+    ma = df["EMA7"]
 
     if len(ma) < lookback:
         return []

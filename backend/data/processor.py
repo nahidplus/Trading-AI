@@ -24,55 +24,63 @@ class MarketDataProcessor:
         raw_candles
     ):
 
-        df = pd.DataFrame(
-            raw_candles,
-            columns=self.COLUMNS
-        )
+        return klines_to_dataframe(raw_candles)
 
 
-        numeric_columns = [
+def klines_to_dataframe(raw_candles):
+    """Convert raw Binance kline payload into a DataFrame.
 
-            "open",
-            "high",
-            "low",
-            "close",
-            "volume",
-            "quote_asset_volume",
-            "taker_buy_base_volume",
-            "taker_buy_quote_volume"
+    Backwards-compatible module-level helper used by the older
+    strategy, backtest and test code.
 
-        ]
+    Produces the same columns as ``MarketDataProcessor.process`` plus a
+    ``timestamp`` column (aliasing ``open_time``) which the older code
+    expects. The canonical EMA columns are ``EMA7`` / ``EMA25`` and are
+    added later by ``indicators.moving_average.add_moving_averages``.
+    """
 
+    df = pd.DataFrame(
+        raw_candles,
+        columns=MarketDataProcessor.COLUMNS
+    )
 
-        for column in numeric_columns:
+    numeric_columns = [
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_asset_volume",
+        "taker_buy_base_volume",
+        "taker_buy_quote_volume"
+    ]
 
-            df[column] = df[column].astype(float)
+    for column in numeric_columns:
 
+        df[column] = df[column].astype(float)
 
-        integer_columns = [
+    integer_columns = [
+        "open_time",
+        "close_time",
+        "number_of_trades"
+    ]
 
-            "open_time",
-            "close_time",
-            "number_of_trades"
+    for column in integer_columns:
 
-        ]
+        df[column] = df[column].astype("int64")
 
+    df = df.sort_values(
+        "open_time"
+    ).reset_index(
+        drop=True
+    )
 
-        for column in integer_columns:
+    df.drop(
+        columns=["ignore"],
+        inplace=True
+    )
 
-         df[column] = df[column].astype("int64")
+    # Backwards-compatible timestamp column for older callers.
+    df["timestamp"] = df["open_time"]
 
-
-        df = df.sort_values(
-            "open_time"
-        ).reset_index(
-            drop=True
-        )
-
-        df.drop(
-           columns=["ignore"],
-           inplace=True
-        )
-
-        
-        return df
+    return df

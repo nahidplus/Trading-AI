@@ -13,8 +13,8 @@ def find_crossover_candle(df, signal):
         if signal == "LONG":
 
             if (
-                previous["MA7"] < previous["MA25"]
-                and current["MA7"] > current["MA25"]
+                previous["EMA7"] < previous["EMA25"]
+                and current["EMA7"] > current["EMA25"]
             ):
                 return current
 
@@ -22,8 +22,8 @@ def find_crossover_candle(df, signal):
         elif signal == "SHORT":
 
             if (
-                previous["MA7"] > previous["MA25"]
-                and current["MA7"] < current["MA25"]
+                previous["EMA7"] > previous["EMA25"]
+                and current["EMA7"] < current["EMA25"]
             ):
                 return current
 

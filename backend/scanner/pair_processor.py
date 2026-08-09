@@ -3,8 +3,6 @@ from backend.data.processor import MarketDataProcessor
 from backend.indicators.moving_average import add_moving_averages
 from backend.core.crossover_pipeline import CrossoverPipeline
 
-import time
-
 
 class PairProcessor:
 
@@ -19,7 +17,8 @@ class PairProcessor:
     def process(
         self,
         symbol,
-        timeframe
+        timeframe,
+        persist=True
     ):
 
         try:
@@ -48,11 +47,11 @@ class PairProcessor:
 
                 ema25=df["EMA25"].tolist(),
 
-                event_time=int(
+                event_time=None,
 
-                    time.time() * 1000
+                open_times=df["open_time"].tolist(),
 
-                )
+                persist=persist
 
             )
 

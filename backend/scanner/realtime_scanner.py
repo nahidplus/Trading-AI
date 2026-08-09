@@ -33,7 +33,7 @@ TIMEFRAMES = [
 class RealtimeScanner:
 
 
-    def __init__(self):
+    def __init__(self, candidate_source=None, persist=True):
 
         self.processor = PairProcessor()
 
@@ -43,16 +43,21 @@ class RealtimeScanner:
 
         self.alert_manager = AlertManager()
 
-        self.watchlist_builder = WatchlistBuilder()
+        self.watchlist_builder = candidate_source or WatchlistBuilder()
+
+        self.persist = persist
 
 
     def scan(self):
 
-        watchlist = (
+        try:
+            watchlist = self.watchlist_builder.build()
+        except Exception as error:
+            print(f"Unable to load scan candidates: {error}")
+            self.summary.print()
+            return
 
-            self.watchlist_builder.build()
-
-        )
+        watchlist = self._normalize_symbols(watchlist)
 
         print()
 
@@ -94,7 +99,9 @@ class RealtimeScanner:
 
                     symbol,
 
-                    timeframe
+                    timeframe,
+
+                    persist=self.persist
 
                 )
 
@@ -205,6 +212,19 @@ class RealtimeScanner:
 # ==========================================================
 
         self.summary.print()
+
+    @staticmethod
+    def _normalize_symbols(symbols):
+        if not isinstance(symbols, (list, tuple)):
+            return []
+
+        return list(dict.fromkeys(
+            symbol
+            for symbol in symbols
+            if isinstance(symbol, str)
+            and symbol
+            and symbol.endswith("USDT")
+        ))
 
 
 def main():

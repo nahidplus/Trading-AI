@@ -3,8 +3,8 @@ def detect_trend(df):
     current = df.iloc[-1]
 
     price = current["close"]
-    ma7 = current["MA7"]
-    ma25 = current["MA25"]
+    ma7 = current["EMA7"]
+    ma25 = current["EMA25"]
 
 
     trend = "NEUTRAL"

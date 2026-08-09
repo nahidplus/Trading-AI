@@ -31,7 +31,7 @@ def candle_gap_filter(df, signal, timeframe="1m"):
 
             row = df.iloc[i]
 
-            if row["MA7"] < row["MA25"]:
+            if row["EMA7"] < row["EMA25"]:
 
                 count += 1
 
@@ -46,7 +46,7 @@ def candle_gap_filter(df, signal, timeframe="1m"):
 
             row = df.iloc[i]
 
-            if row["MA7"] > row["MA25"]:
+            if row["EMA7"] > row["EMA25"]:
 
                 count += 1
 

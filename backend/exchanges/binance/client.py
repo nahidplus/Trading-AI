@@ -11,13 +11,15 @@ class BinanceClient:
         self,
         symbol,
         interval,
-        limit=100
+        limit=100,
+        end_time=None
     ):
 
         return self.rest.get_klines(
             symbol,
             interval,
-            limit
+            limit,
+            end_time
         )
 
     def ticker_24hr(self):

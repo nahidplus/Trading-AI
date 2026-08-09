@@ -18,7 +18,7 @@ def count_low_above_ma7(df):
 
         candle = df.iloc[i]
 
-        if candle["low"] > candle["MA7"]:
+        if candle["low"] > candle["EMA7"]:
             count += 1
         else:
             break
@@ -38,8 +38,8 @@ def count_body_above_ma7(df):
         candle = df.iloc[i]
 
         if (
-            candle["open"] > candle["MA7"]
-            and candle["close"] > candle["MA7"]
+            candle["open"] > candle["EMA7"]
+            and candle["close"] > candle["EMA7"]
         ):
             count += 1
         else:

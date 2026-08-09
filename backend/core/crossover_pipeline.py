@@ -22,7 +22,9 @@ class CrossoverPipeline:
         timeframe,
         ema7,
         ema25,
-        event_time
+        event_time=None,
+        open_times=None,
+        persist=True
     ):
 
         detector = CrossoverDetector(
@@ -38,6 +40,29 @@ class CrossoverPipeline:
                 "status": "NO_CROSS"
             }
 
+        # Event identity (Phase 2B): event_time must be the crossover candle's
+        # open_time, NOT the scan/wall-clock time. Resolve it from the candle
+        # open times when available, so repeated scans of the same crossover
+        # map to the same (symbol, timeframe, event_time) key.
+        resolved_event_time = event_time
+
+        if (
+            open_times is not None
+            and cross["index"] < len(open_times)
+        ):
+            resolved_event_time = int(open_times[cross["index"]])
+
+        if resolved_event_time is None:
+            return {
+                "status": "ERROR",
+                "message": "Missing event time (no candle open_time available)"
+            }
+
+        # Journal the EMA values AT the crossover candle (not the last value),
+        # so new rows are directly reconciliable to the source candle.
+        ema7_at_cross = ema7[cross["index"]] if cross["index"] < len(ema7) else ema7[-1]
+        ema25_at_cross = ema25[cross["index"]] if cross["index"] < len(ema25) else ema25[-1]
+
         rule = TIMEFRAME_RULES.get(timeframe)
 
         if rule is None:
@@ -50,7 +75,7 @@ class CrossoverPipeline:
             self.history.get_previous_cross_gap(
                 symbol,
                 timeframe,
-                event_time
+                resolved_event_time
             )
         )
 
@@ -59,7 +84,7 @@ class CrossoverPipeline:
                 symbol,
                 timeframe,
                 30,
-                event_time
+                resolved_event_time
             )
         )
 
@@ -82,17 +107,18 @@ class CrossoverPipeline:
             symbol,
             timeframe,
             cross["direction"],
-            event_time
+            resolved_event_time
         )
 
-        save_crossover_event(
-            symbol=symbol,
-            timeframe=timeframe,
-            direction=cross["direction"],
-            event_time=event_time,
-            ema7=ema7[-1],
-            ema25=ema25[-1]
-        )
+        if persist:
+            save_crossover_event(
+                symbol=symbol,
+                timeframe=timeframe,
+                direction=cross["direction"],
+                event_time=resolved_event_time,
+                ema7=ema7_at_cross,
+                ema25=ema25_at_cross
+            )
 
         # ---------------------------------------
         # Timeframe Based Alert Logic
@@ -112,6 +138,8 @@ class CrossoverPipeline:
 
                 "candles_ago": cross["candles_ago"],
 
+                "event_time": resolved_event_time,
+
                 "alert": alert,
 
                 "previous_cross_gap": previous_cross_gap,
@@ -124,6 +152,7 @@ class CrossoverPipeline:
             "status": "SAVED",
             "direction": cross["direction"],
             "candles_ago": cross["candles_ago"],
+            "event_time": resolved_event_time,
             "alert": alert,
             "previous_cross_gap": previous_cross_gap,
             "recent_crosses": recent_count

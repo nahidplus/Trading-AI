@@ -5,7 +5,7 @@ from behaviour.slope import analyze_ma7_slope
 
 data = {
 
-    "MA7": [
+    "EMA7": [
 
         100.00,
 
