@@ -1,0 +1,217 @@
+{
+    "schema_version": "1.0",
+    "corpus_version": "1.0",
+    "fixture_kind": "finalized_kline",
+    "cases": [
+        {
+            "fixture_id": "final-001-btc-high-price",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "BTCUSDT",
+            "market_type": "perpetual",
+            "base_asset": "BTC",
+            "quote_asset": "USDT",
+            "interval": "1h",
+            "raw_payload": [
+                [
+                    1786446000000,
+                    "60000.10",
+                    "60500.20",
+                    "59900.30",
+                    "60300.40",
+                    "0.000001",
+                    1786449599999,
+                    "0.0603004",
+                    321,
+                    "0.0000005",
+                    "0.0301502",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T12:00:00.000000Z",
+            "as_of": "2026-08-11T12:00:00.000000Z",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": false,
+                "is_final": true,
+                "migration_gate": "parity_acceptable"
+            }
+        },
+        {
+            "fixture_id": "final-002-eth-medium-price",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "ETHUSDT",
+            "market_type": "perpetual",
+            "base_asset": "ETH",
+            "quote_asset": "USDT",
+            "interval": "1h",
+            "raw_payload": [
+                [
+                    1786442400000,
+                    "2450.25",
+                    "2488.75",
+                    "2430.50",
+                    "2475.125",
+                    "1250.5",
+                    1786445999999,
+                    "3094375.5",
+                    65432,
+                    "625.25",
+                    "1547187.75",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T11:00:30.000000Z",
+            "as_of": "2026-08-11T12:00:00.000000Z",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": false,
+                "is_final": true,
+                "migration_gate": "parity_acceptable"
+            }
+        },
+        {
+            "fixture_id": "final-003-xrp-precision-loss",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "XRPUSDT",
+            "market_type": "perpetual",
+            "base_asset": "XRP",
+            "quote_asset": "USDT",
+            "interval": "1h",
+            "raw_payload": [
+                [
+                    1786438800000,
+                    "0.125",
+                    "0.130",
+                    "0.120",
+                    "0.1234567890123456789",
+                    "2500000.5",
+                    1786442399999,
+                    "308641.5",
+                    87654,
+                    "1250000.25",
+                    "154320.75",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T10:00:00.000000Z",
+            "as_of": "2026-08-11T12:00:00.000000Z",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": true,
+                "is_final": true,
+                "migration_gate": "review_required"
+            }
+        },
+        {
+            "fixture_id": "final-004-shib-small-price-large-quantity",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "SHIBUSDT",
+            "market_type": "perpetual",
+            "base_asset": "SHIB",
+            "quote_asset": "USDT",
+            "interval": "1h",
+            "raw_payload": [
+                [
+                    1786435200000,
+                    "0.00001230",
+                    "0.00001250",
+                    "0.00001210",
+                    "0.00001234",
+                    "500000000000",
+                    1786438799999,
+                    "6170000.5",
+                    7654321,
+                    "250000000000",
+                    "3085000.25",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T09:05:00.000000Z",
+            "as_of": "2026-08-11T12:00:00.000000Z",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": false,
+                "is_final": true,
+                "migration_gate": "parity_acceptable"
+            }
+        },
+        {
+            "fixture_id": "final-005-doge-zero-trades",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "DOGEUSDT",
+            "market_type": "perpetual",
+            "base_asset": "DOGE",
+            "quote_asset": "USDT",
+            "interval": "1h",
+            "raw_payload": [
+                [
+                    1786431600000,
+                    "0.1000",
+                    "0.1000",
+                    "0.1000",
+                    "0.1000",
+                    "0",
+                    1786435199999,
+                    "0",
+                    0,
+                    "0",
+                    "0",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T08:00:00.000000Z",
+            "as_of": "2026-08-11T12:00:00.000000Z",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": false,
+                "is_final": true,
+                "migration_gate": "parity_acceptable"
+            }
+        },
+        {
+            "fixture_id": "final-006-sol-offset-boundary",
+            "synthetic": true,
+            "metric": "klines",
+            "venue_symbol": "SOLUSDT",
+            "market_type": "perpetual",
+            "base_asset": "SOL",
+            "quote_asset": "USDT",
+            "interval": "1m",
+            "raw_payload": [
+                [
+                    1786449540000,
+                    "150.10",
+                    "150.25",
+                    "149.95",
+                    "150.00",
+                    "0.001",
+                    1786449599999,
+                    "0.15",
+                    987654321,
+                    "0.0005",
+                    "0.075",
+                    "0"
+                ]
+            ],
+            "received_at": "2026-08-11T14:00:00+02:00",
+            "as_of": "2026-08-11T14:00:00+02:00",
+            "source_observation_id": null,
+            "expected": {
+                "canonical_regressions": 0,
+                "legacy_risk": false,
+                "is_final": true,
+                "migration_gate": "parity_acceptable"
+            }
+        }
+    ]
+}

@@ -120,3 +120,40 @@ class BinanceREST:
         response.raise_for_status()
 
         return response.json()
+
+    def get_klines_raw(
+        self,
+        symbol="BTCUSDT",
+        interval="1m",
+        limit=1,
+        end_time=None,
+    ):
+        """Return exact public kline response bytes for raw-first ingestion."""
+
+        endpoint = "/fapi/v1/klines"
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "limit": limit,
+        }
+        if end_time is not None:
+            params["endTime"] = end_time
+
+        response = self.session.get(
+            self.BASE_URL + endpoint,
+            params=params,
+            timeout=10,
+        )
+        response.raise_for_status()
+        return bytes(response.content)
+
+    def get_funding_rate_raw(self, symbol="BTCUSDT", limit=2):
+        """Return exact public funding-history bytes for raw-first ingestion."""
+
+        response = self.session.get(
+            self.BASE_URL + "/fapi/v1/fundingRate",
+            params={"symbol": symbol, "limit": limit},
+            timeout=10,
+        )
+        response.raise_for_status()
+        return bytes(response.content)
