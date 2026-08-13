@@ -41,6 +41,19 @@ from backend.domain import (
     TemporalIntegrityPolicy,
     TemporalIssueCode,
 )
+from backend.exchanges.binance.capabilities import (
+    build_binance_rest_capability_registry,
+)
+from backend.exchanges.binance.orderbook_ws import (
+    BINANCE_DEPTH_WS_SOURCE,
+    BINANCE_ORDER_BOOK_SOURCE,
+    BinanceOrderBookSynchronizer,
+)
+from backend.exchanges.binance.shadow_ingestion_adapter import (
+    BTCUSDT_FUNDING_INTERVAL,
+    BinancePublicRestShadowAdapter,
+    StaticBinanceInstrumentResolver,
+)
 from backend.ingestion import (
     NormalizationError,
     NormalizationResult,
@@ -778,3 +791,408 @@ def test_runtime_clear_and_rebuild_uses_reopened_durable_authority(tmp_path):
     rebuilt = replacement.read(result.runtime_key, NOW)
     assert rebuilt.status is RuntimeStateStatus.FRESH
     assert rebuilt.value == canonical_runtime_value(committed)
+
+
+def test_open_interest_capability_unsupported_persists_raw_and_never_normalizes(
+    tmp_path,
+):
+    adapter = BinancePublicRestShadowAdapter(
+        StaticBinanceInstrumentResolver((BTC,))
+    )
+    prepared = adapter.prepare_open_interest(
+        b'{"symbol":"BTCUSDT","openInterest":"243978.500","time":1786449600000}',
+        symbol="BTCUSDT",
+        received_at=NOW,
+        coverage_inputs=(
+            CoverageInput(
+                source="binance:fapi:v1:openInterest",
+                support_state=SupportState.UNSUPPORTED,
+                health=SourceHealthState.UNAVAILABLE,
+                observed=False,
+            ),
+        ),
+    )
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert result.capability_state is SupportState.UNSUPPORTED
+    assert store.raw.get(result.raw_reference) is not None
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}
+
+
+def test_liquidations_capability_unsupported_persists_raw_and_never_normalizes(
+    tmp_path,
+):
+    adapter = BinancePublicRestShadowAdapter(
+        StaticBinanceInstrumentResolver((BTC,))
+    )
+    liquidation_ws_event = (
+        b'{"e":"forceOrder","E":1786449600000,'
+        b'"o":{"s":"BTCUSDT","S":"SELL","o":"LIMIT","f":"IOC",'
+        b'"q":"1.250","p":"61234.50","ap":"61230.00","X":"FILLED",'
+        b'"l":"1.250","z":"1.250","T":1786449600000}}'
+    )
+    prepared = adapter.prepare_liquidation_ws(
+        liquidation_ws_event,
+        symbol="BTCUSDT",
+        received_at=NOW,
+        coverage_inputs=(
+            CoverageInput(
+                source="binance:fstream:forceOrder",
+                support_state=SupportState.UNSUPPORTED,
+                health=SourceHealthState.UNAVAILABLE,
+                observed=False,
+            ),
+        ),
+    )
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert result.capability_state is SupportState.UNSUPPORTED
+    assert store.raw.get(result.raw_reference) is not None
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}
+    assert result.coverage.score is None
+
+
+def test_mark_price_supported_path_normalizes_and_publishes_runtime(tmp_path):
+    adapter = BinancePublicRestShadowAdapter(
+        StaticBinanceInstrumentResolver((BTC,))
+    )
+    prepared = adapter.prepare_premium_index(
+        (
+            b'{"symbol":"BTCUSDT","markPrice":"61234.50000000",'
+            b'"indexPrice":"61230.25000000",'
+            b'"estimatedSettlePrice":"61235.00000000",'
+            b'"lastFundingRate":"0.00010000","nextFundingTime":1786478400000,'
+            b'"time":1786449600000}'
+        ),
+        symbol="BTCUSDT",
+        interval=BTCUSDT_FUNDING_INTERVAL,
+        received_at=NOW,
+        coverage_inputs=(
+            CoverageInput(
+                source="binance:fapi:v1:premiumIndex",
+                support_state=SupportState.SUPPORTED,
+                health=SourceHealthState.HEALTHY,
+                observed=True,
+            ),
+        ),
+    )
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.PUBLISHED
+    assert result.capability_state is SupportState.SUPPORTED
+    assert store.raw.get(result.raw_reference) is not None
+    normalized = store.normalized.get(result.normalized_reference)
+    assert normalized is not None
+    assert normalized.evidence.value["metric"] == "mark_price"
+    assert normalized.evidence.value["mark_price"]["unit"]["kind"] == "price"
+    assert normalized.evidence.value["mark_price"]["value"] == "61234.5"
+    assert (
+        normalized.evidence.value["last_funding_rate"]["unit"]["kind"]
+        == "rate"
+    )
+    # RAW keeps the exact source lexeme.
+    assert store.raw.get(result.raw_reference).payload == (
+        b'{"symbol":"BTCUSDT","markPrice":"61234.50000000",'
+        b'"indexPrice":"61230.25000000",'
+        b'"estimatedSettlePrice":"61235.00000000",'
+        b'"lastFundingRate":"0.00010000","nextFundingTime":1786478400000,'
+        b'"time":1786449600000}'
+    )
+    assert runtime.entries[result.runtime_key] is not None
+
+
+def test_order_book_capability_unsupported_persists_raw_and_never_normalizes(
+    tmp_path,
+):
+    adapter = BinancePublicRestShadowAdapter(
+        StaticBinanceInstrumentResolver((BTC,))
+    )
+    prepared = adapter.prepare_order_book(
+        (
+            b'{"lastUpdateId":1027024,'
+            b'"bids":[["63500.10","2.5"],["63500.00","1.20"]],'
+            b'"asks":[["63510.20","0.8"],["63511.00","3.10"]]}'
+        ),
+        symbol="BTCUSDT",
+        limit=5,
+        received_at=NOW,
+        coverage_inputs=(
+            CoverageInput(
+                source="binance:fapi:v1:depth",
+                support_state=SupportState.UNSUPPORTED,
+                health=SourceHealthState.UNAVAILABLE,
+                observed=False,
+            ),
+        ),
+    )
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert result.capability_state is SupportState.UNSUPPORTED
+    assert store.raw.get(result.raw_reference) is not None
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}
+    assert result.coverage.score is None
+
+
+class _OrderBookClock:
+    def __call__(self):
+        return NOW
+
+
+def _order_book_sync():
+    adapter = BinancePublicRestShadowAdapter(
+        StaticBinanceInstrumentResolver((BTC,))
+    )
+    return BinanceOrderBookSynchronizer(
+        adapter,
+        symbol="BTCUSDT",
+        clock=_OrderBookClock(),
+    )
+
+
+def _supported_order_book_registry():
+    return CapabilityRegistry(
+        "fixture:order-book-supported",
+        "1.0",
+        (
+            CapabilityRecord(
+                identity=CapabilityIdentity(
+                    "binance",
+                    MarketType.PERPETUAL,
+                    "order_book",
+                ),
+                support_state=SupportState.SUPPORTED,
+                methods=(AcquisitionMethod.REST, AcquisitionMethod.WEBSOCKET),
+                retention=RetentionPolicy(HistoryAvailability.REALTIME_ONLY),
+                authentication=AuthenticationRequirement.PUBLIC,
+                access_cost=AccessCostClass.FREE,
+                declaration_source="fixture:order-book-supported",
+                declaration_version="1.0",
+            ),
+        ),
+    )
+
+
+def _supported_order_book_observation(prepared):
+    return replace(
+        prepared.observation,
+        coverage_inputs=(
+            CoverageInput(
+                source=prepared.observation.source,
+                support_state=SupportState.SUPPORTED,
+                health=SourceHealthState.HEALTHY,
+                observed=True,
+            ),
+        ),
+    )
+
+
+_SNAPSHOT_BYTES = (
+    b'{"lastUpdateId":1027024,'
+    b'"bids":[["63500.10","2.5"],["63500.00","1.20"]],'
+    b'"asks":[["63510.20","0.8"],["63511.00","3.10"]]}'
+)
+_DIFF_BYTES = (
+    b'{"e":"depthUpdate","E":1786449600001,"s":"BTCUSDT",'
+    b'"U":1027025,"u":1027026,"pu":1027024,'
+    b'"b":[["63500.10","3.00000000"]],"a":[]}'
+)
+_SUPPORTED_DIFF_BYTES = (
+    b'{"e":"depthUpdate","E":1786449600000,"s":"BTCUSDT",'
+    b'"U":1027025,"u":1027026,"pu":1027024,'
+    b'"b":[["63500.10","3.00000000"]],'
+    b'"a":[["63510.20","0.00000000"]]}'
+)
+
+
+@pytest.mark.parametrize("kind", ("snapshot", "delta"))
+def test_order_book_test_local_supported_path_is_durable_and_published(
+    tmp_path,
+    kind,
+):
+    sync = _order_book_sync()
+    snapshot = sync.prepare_snapshot_observation(_SNAPSHOT_BYTES, limit=5)
+    prepared = (
+        snapshot
+        if kind == "snapshot"
+        else sync.prepare_diff_observation(_SUPPORTED_DIFF_BYTES)
+    )
+    observation = _supported_order_book_observation(prepared)
+    events = []
+    runtime = InMemoryRuntimeStore(events)
+    database_dir = tmp_path / kind
+    database_dir.mkdir()
+    pipeline, store, _, sink, _ = build_pipeline(
+        database_dir,
+        normalizer=prepared.normalizer,
+        registry=_supported_order_book_registry(),
+        runtime_store=runtime,
+        events=events,
+    )
+
+    result = pipeline.ingest(observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.PUBLISHED
+    assert result.capability_state is SupportState.SUPPORTED
+    assert result.temporal.disposition is TemporalDisposition.ELIGIBLE
+    assert result.quality.disposition is QualityDisposition.ALLOW
+    assert result.raw_append_result is AppendResult.INSERTED
+    assert result.normalized_append_result is AppendResult.INSERTED
+    assert result.runtime_projection_succeeded is True
+    assert events == ["raw-commit", "normalized-commit", "runtime-put"]
+
+    raw = store.raw.get(result.raw_reference)
+    normalized = store.normalized.get(result.normalized_reference)
+    assert raw.payload == observation.raw_payload
+    assert normalized.lineage.parents == (raw.reference,)
+    assert store.lineage.traverse_backwards(normalized.reference) == (
+        normalized.lineage,
+        raw.lineage,
+    )
+    assert runtime.read(result.runtime_key, NOW).status is RuntimeStateStatus.FRESH
+    assert runtime.entries[result.runtime_key].value == canonical_runtime_value(
+        normalized
+    )
+    assert sink.records[-1].coverage_score == 1.0
+
+    value = normalized.evidence.value
+    first_level = (value["bids"] or value["asks"])[0]
+    assert first_level["price"]["unit"]["kind"] == "price"
+    assert first_level["price"]["unit"]["base_asset"] == "BTC"
+    assert first_level["price"]["unit"]["quote_asset"] == "USDT"
+    assert first_level["quantity"]["unit"]["kind"] == "base_asset_quantity"
+    assert first_level["quantity"]["unit"]["base_asset"] == "BTC"
+    for derived in (
+        "imbalance",
+        "spread",
+        "liquidity_score",
+        "notional_depth",
+        "market_impact",
+    ):
+        assert derived not in value
+
+    replay = pipeline.ingest(observation, as_of=NOW)
+    assert replay.status is ShadowPipelineStatus.PUBLISHED
+    assert replay.raw_append_result is AppendResult.ALREADY_PRESENT
+    assert replay.normalized_append_result is AppendResult.ALREADY_PRESENT
+    assert store.raw.get(replay.raw_reference) == raw
+    assert store.normalized.get(replay.normalized_reference) == normalized
+
+    if kind == "snapshot":
+        assert normalized.evidence.event_time == NOW
+        assert normalized.evidence.available_at == NOW
+        assert "receipt-time proxy" in value["event_time_semantics"]
+    else:
+        assert value["delta"] == {
+            "event_type": "depthUpdate",
+            "event_time_ms": 1786449600000,
+            "first_update_id": 1027025,
+            "final_update_id": 1027026,
+            "previous_final_update_id": 1027024,
+        }
+        assert value["asks"][0]["quantity"]["value"] == "0"
+
+
+def test_order_book_ws_snapshot_observation_persists_raw_and_stops_unsupported(
+    tmp_path,
+):
+    sync = _order_book_sync()
+    prepared = sync.prepare_snapshot_observation(_SNAPSHOT_BYTES, limit=5)
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert result.capability_state is SupportState.UNSUPPORTED
+    assert result.normalized_reference is None
+    assert result.runtime_key is None
+    stored = store.raw.get(result.raw_reference)
+    assert stored is not None
+    # RAW payload is byte-identical to the observation input.
+    assert stored.payload == _SNAPSHOT_BYTES
+    assert stored.payload == prepared.observation.raw_payload
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}
+    assert result.coverage.score is None
+
+
+def test_order_book_ws_diff_observation_persists_raw_and_stops_unsupported(
+    tmp_path,
+):
+    sync = _order_book_sync()
+    sync.prepare_snapshot_observation(_SNAPSHOT_BYTES, limit=5)
+    prepared = sync.prepare_diff_observation(_DIFF_BYTES)
+    assert prepared.observation.source == BINANCE_DEPTH_WS_SOURCE
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    assert result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    stored = store.raw.get(result.raw_reference)
+    assert stored is not None
+    assert stored.payload == _DIFF_BYTES
+    assert stored.payload == prepared.observation.raw_payload
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}
+
+
+def test_order_book_ws_observation_deterministic_raw_persistence(tmp_path):
+    sync = _order_book_sync()
+    prepared = sync.prepare_snapshot_observation(_SNAPSHOT_BYTES, limit=5)
+    pipeline, store, runtime, _, _ = build_pipeline(
+        tmp_path,
+        normalizer=prepared.normalizer,
+        registry=build_binance_rest_capability_registry(),
+    )
+
+    first_result = pipeline.ingest(prepared.observation, as_of=NOW)
+    second_result = pipeline.ingest(prepared.observation, as_of=NOW)
+
+    # Same input bytes -> identical RAW stored (deterministic replay), both
+    # gated at CAPABILITY_UNSUPPORTED with no normalized/runtime output.
+    assert first_result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert second_result.status is ShadowPipelineStatus.CAPABILITY_UNSUPPORTED
+    assert (
+        store.raw.get(first_result.raw_reference).payload
+        == store.raw.get(second_result.raw_reference).payload
+        == _SNAPSHOT_BYTES
+    )
+    assert store.normalized.list_records() == ()
+    assert runtime.entries == {}

@@ -75,6 +75,7 @@ class BookIntegrityTracker:
     def __init__(self) -> None:
         self._state = BookSyncState.AWAITING_SNAPSHOT
         self._last_update_id: int | None = None
+        self._previous_final_update_id: int | None = None
 
     @property
     def state(self) -> BookSyncState:
@@ -90,6 +91,7 @@ class BookIntegrityTracker:
         if update.kind is BookUpdateKind.SNAPSHOT:
             self._state = BookSyncState.SYNCHRONIZED
             self._last_update_id = update.final_update_id
+            self._previous_final_update_id = None
             return self._result(BookUpdateAction.APPLIED)
 
         if self._state is not BookSyncState.SYNCHRONIZED:
@@ -105,28 +107,27 @@ class BookIntegrityTracker:
         if update.final_update_id <= self._last_update_id:
             return self._result(BookUpdateAction.IGNORED_OLD)
 
-        if (
-            update.previous_final_update_id is not None
-            and update.previous_final_update_id != self._last_update_id
-        ):
+        if self._previous_final_update_id is None:
+            expected_update_id = self._last_update_id + 1
+            if not (
+                update.first_update_id
+                <= expected_update_id
+                <= update.final_update_id
+            ):
+                return self._require_reset(BookIntegrityReason.SEQUENCE_GAP)
+        elif update.previous_final_update_id != self._previous_final_update_id:
             return self._require_reset(
                 BookIntegrityReason.PREVIOUS_SEQUENCE_MISMATCH
             )
 
-        expected_update_id = self._last_update_id + 1
-        if not (
-            update.first_update_id
-            <= expected_update_id
-            <= update.final_update_id
-        ):
-            return self._require_reset(BookIntegrityReason.SEQUENCE_GAP)
-
         self._last_update_id = update.final_update_id
+        self._previous_final_update_id = update.final_update_id
         return self._result(BookUpdateAction.APPLIED)
 
     def restart(self) -> BookIntegrityResult:
         self._state = BookSyncState.AWAITING_SNAPSHOT
         self._last_update_id = None
+        self._previous_final_update_id = None
         return self._result(
             BookUpdateAction.RESET_REQUIRED,
             BookIntegrityReason.RESTART,
@@ -138,6 +139,7 @@ class BookIntegrityTracker:
     ) -> BookIntegrityResult:
         self._state = BookSyncState.RESET_REQUIRED
         self._last_update_id = None
+        self._previous_final_update_id = None
         return self._result(BookUpdateAction.RESET_REQUIRED, reason)
 
     def _result(

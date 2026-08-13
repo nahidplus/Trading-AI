@@ -80,14 +80,14 @@ def test_forced_sequence_gap_requires_reset_and_discards_sequence_anchor():
     assert tracker.state is BookSyncState.RESET_REQUIRED
 
 
-def test_previous_sequence_mismatch_requires_reset_even_if_range_overlaps():
+def test_first_delta_ignores_pre_snapshot_previous_sequence_when_bracketed():
     tracker = BookIntegrityTracker()
     tracker.apply(snapshot())
 
     result = tracker.apply(delta(100, 101, previous=99))
 
-    assert result.action is BookUpdateAction.RESET_REQUIRED
-    assert result.reason is BookIntegrityReason.PREVIOUS_SEQUENCE_MISMATCH
+    assert result.action is BookUpdateAction.APPLIED
+    assert result.reason is BookIntegrityReason.NONE
 
 
 def test_new_snapshot_recovers_after_gap():

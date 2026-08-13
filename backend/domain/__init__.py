@@ -85,6 +85,19 @@ from backend.domain.model_governance import (
     assess_regime_coverage,
     evaluate_model_promotion,
 )
+from backend.domain.oi_policy import (
+    OI_FEATURE_POLICY_SCHEMA_VERSION,
+    OI_SOURCE_METRIC,
+    OI_UNKNOWN_UNIT_STATUS,
+    OIForbiddenTransformation,
+    OIFeatureAssessment,
+    OIFeatureMetadata,
+    OIFeaturePolicy,
+    OIMeasurementSemantics,
+    OITransformation,
+    default_oi_feature_policy,
+    streams_can_be_merged,
+)
 from backend.domain.observability import (
     SourceMetricTelemetry,
     TelemetryAssessment,
@@ -214,6 +227,15 @@ __all__ = [
     "PromotionCriterion",
     "PromotionDecision",
     "PromotionGateResult",
+    "OI_FEATURE_POLICY_SCHEMA_VERSION",
+    "OI_SOURCE_METRIC",
+    "OI_UNKNOWN_UNIT_STATUS",
+    "OIForbiddenTransformation",
+    "OIFeatureAssessment",
+    "OIFeatureMetadata",
+    "OIFeaturePolicy",
+    "OIMeasurementSemantics",
+    "OITransformation",
     "QualityDisposition",
     "QualityIssueCode",
     "REQUIRED_MARKET_REGIMES",
@@ -273,5 +295,7 @@ __all__ = [
     "knowledge_age",
     "parse_timestamp",
     "serialize_timestamp",
+    "default_oi_feature_policy",
+    "streams_can_be_merged",
     "to_quote_notional",
 ]

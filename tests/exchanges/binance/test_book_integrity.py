@@ -32,7 +32,7 @@ def test_binance_delta_fields_translate_with_previous_update_anchor():
     assert update.previous_final_update_id == 100
 
 
-def test_binance_fixture_replay_detects_gap_and_recovers_from_snapshot():
+def test_binance_fixture_replay_accepts_true_u_when_pu_chain_is_continuous():
     tracker = BookIntegrityTracker()
     tracker.apply(binance_snapshot_update({"lastUpdateId": 100}))
     tracker.apply(binance_delta_update({"U": 101, "u": 103, "pu": 100}))
@@ -42,8 +42,8 @@ def test_binance_fixture_replay_detects_gap_and_recovers_from_snapshot():
     )
     recovery = tracker.apply(binance_snapshot_update({"lastUpdateId": 200}))
 
-    assert gap.action is BookUpdateAction.RESET_REQUIRED
-    assert gap.reason is BookIntegrityReason.SEQUENCE_GAP
+    assert gap.action is BookUpdateAction.APPLIED
+    assert gap.reason is BookIntegrityReason.NONE
     assert recovery.action is BookUpdateAction.APPLIED
     assert recovery.last_update_id == 200
 

@@ -18,7 +18,7 @@ from backend.domain.capability import (
 from backend.domain.instrument import MarketType
 
 
-BINANCE_REST_CAPABILITY_VERSION = "1.1"
+BINANCE_REST_CAPABILITY_VERSION = "1.2"
 _DECLARATION_SOURCE = "trading-ai.backend.exchanges.binance.rest"
 
 
@@ -88,15 +88,61 @@ def build_binance_rest_capability_registry() -> CapabilityRegistry:
             declaration_source=_DECLARATION_SOURCE,
             declaration_version=BINANCE_REST_CAPABILITY_VERSION,
         ),
+        CapabilityRecord(
+            identity=_identity("mark_price"),
+            support_state=SupportState.SUPPORTED,
+            methods=(AcquisitionMethod.REST,),
+            retention=RetentionPolicy(HistoryAvailability.REALTIME_ONLY),
+            authentication=AuthenticationRequirement.PUBLIC,
+            access_cost=AccessCostClass.FREE,
+            limitations=(
+                "Realtime snapshot only; the premiumIndex endpoint serves no "
+                "history, so historical availability is NOT claimed from this "
+                "source.",
+                "Historical mark price is a separate source "
+                "(/fapi/v1/markPriceKlines) that is not onboarded here.",
+            ),
+            notes=(
+                "Promoted by P0-MARK-04 from the P0-MARK-01 shadow foundation "
+                "after live validation (P0-MARK-LIVE-01) and capability review "
+                "(P0-MARK-02/03). Declared from BinanceREST.get_premium_index_raw "
+                "with typed normalization (CanonicalUnit.PRICE / RATE)."
+            ),
+            declaration_source=_DECLARATION_SOURCE,
+            declaration_version=BINANCE_REST_CAPABILITY_VERSION,
+        ),
         *(
             _unsupported(metric, market_type)
             for metric, market_type in (
                 ("open_interest", MarketType.PERPETUAL),
                 ("liquidations", MarketType.PERPETUAL),
-                ("order_book", MarketType.PERPETUAL),
                 ("websocket_market_data", MarketType.PERPETUAL),
                 ("options", MarketType.OPTION),
             )
+        ),
+        # order_book gains a REST depth snapshot shadow foundation
+        # (P0-ORDERBOOK-01) while remaining UNSUPPORTED; this record replaces
+        # the generic unsupported statement so the declared limitation
+        # reflects the existing shadow path.
+        CapabilityRecord(
+            identity=_identity("order_book"),
+            support_state=SupportState.UNSUPPORTED,
+            methods=(),
+            retention=RetentionPolicy(HistoryAvailability.UNKNOWN),
+            authentication=AuthenticationRequirement.UNKNOWN,
+            access_cost=AccessCostClass.UNKNOWN,
+            limitations=(
+                "REST depth snapshot shadow foundation exists (P0-ORDERBOOK-01) "
+                "but the capability remains UNSUPPORTED: promotion requires live "
+                "validation, sequence correctness, snapshot availability proof, "
+                "and a future WebSocket delta integration decision.",
+            ),
+            notes=(
+                "Repository capability statement: order book data is not yet "
+                "consumed by any feature or trading path."
+            ),
+            declaration_source=_DECLARATION_SOURCE,
+            declaration_version=BINANCE_REST_CAPABILITY_VERSION,
         ),
     )
     return CapabilityRegistry(

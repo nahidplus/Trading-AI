@@ -84,7 +84,7 @@ def test_unimplemented_binance_features_are_not_falsely_supported():
 def test_undeclared_binance_feature_resolves_to_unknown():
     registry = build_binance_rest_capability_registry()
 
-    capability = registry.resolve(capability_identity("mark_price"))
+    capability = registry.resolve(capability_identity("taker_volume"))
 
     assert capability.support_state is SupportState.UNKNOWN
     assert not capability.is_supported

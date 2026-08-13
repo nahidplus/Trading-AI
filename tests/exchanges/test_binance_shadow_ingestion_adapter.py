@@ -16,6 +16,8 @@ from backend.domain import (
     SupportState,
 )
 from backend.exchanges.binance.shadow_ingestion_adapter import (
+    BINANCE_OPEN_INTEREST_HIST_NORMALIZER_NAME,
+    BINANCE_OPEN_INTEREST_NORMALIZER_NAME,
     BINANCE_KLINE_NORMALIZER_NAME,
     BINANCE_SHADOW_NORMALIZER_VERSION,
     BINANCE_TICKER_NORMALIZER_NAME,
@@ -61,9 +63,32 @@ FINAL_KLINE_ROW = [
     "0",
 ]
 
+OPEN_INTEREST_BYTES = (
+    b'{ "symbol":"BTCUSDT", "openInterest":"243978.500", '
+    b'"time":1786449600000 }'
+)
+OPEN_INTEREST_HIST_ROWS = [
+    {
+        "symbol": "BTCUSDT",
+        "sumOpenInterest": "100.0",
+        "sumOpenInterestValue": "6000000.0",
+        "timestamp": NOW_MS - 3_600_000,
+    },
+    {
+        "symbol": "BTCUSDT",
+        "sumOpenInterest": "120.5",
+        "sumOpenInterestValue": "7240000.25",
+        "timestamp": NOW_MS,
+    },
+]
+
 
 def raw_kline(row=FINAL_KLINE_ROW):
     return json.dumps([row], separators=(",", ":")).encode("utf-8")
+
+
+def raw_open_interest_hist(rows=OPEN_INTEREST_HIST_ROWS):
+    return json.dumps(rows, separators=(",", ":")).encode("utf-8")
 
 
 def coverage(source):
@@ -347,3 +372,268 @@ def test_binance_milliseconds_are_strict_utc_integers():
         with pytest.raises(BinanceShadowAdapterError) as captured:
             binance_millis_to_utc(invalid, "timestamp")
         assert captured.value.code is BinanceShadowErrorCode.INVALID_TIMESTAMP
+
+
+def test_open_interest_observation_is_bytes_preserving_and_unit_unknown(adapter):
+    prepared = adapter.prepare_open_interest(
+        OPEN_INTEREST_BYTES,
+        symbol="BTCUSDT",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:fapi:v1:openInterest"),
+    )
+    replay = adapter.prepare_open_interest(
+        OPEN_INTEREST_BYTES,
+        symbol="BTCUSDT",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:fapi:v1:openInterest"),
+    )
+    result = prepared.normalizer.normalize(prepared.observation)
+
+    assert prepared.observation == replay.observation
+    assert result == replay.normalizer.normalize(replay.observation)
+    assert prepared.observation.raw_payload == OPEN_INTEREST_BYTES
+    assert prepared.observation.raw_record_id.endswith("btcusdt:1786449600000")
+    assert prepared.observation.instrument == BTC
+    value = result.evidence.value
+    assert value["metric"] == "open_interest"
+    assert value["source_field"] == "openInterest"
+    assert value["source_unit_status"] == "unknown"
+    assert value["open_interest"] == "243978.500"
+    assert value["transaction_time"] == "2026-08-11T12:00:00.000000Z"
+    assert result.evidence.event_time == NOW
+    assert result.evidence.available_at == NOW
+    assert result.transformation_name == BINANCE_OPEN_INTEREST_NORMALIZER_NAME
+    assert result.transformation_version == BINANCE_SHADOW_NORMALIZER_VERSION
+
+
+@pytest.mark.parametrize(
+    ("payload", "code"),
+    (
+        (b"{", BinanceShadowErrorCode.MALFORMED_JSON),
+        (b"[]", BinanceShadowErrorCode.INVALID_STRUCTURE),
+        (b'{"symbol":"BTCUSDT"}', BinanceShadowErrorCode.INVALID_STRUCTURE),
+        (
+            b'{"symbol":"BTCUSDT","openInterest":"NaN","time":1786449600000}',
+            BinanceShadowErrorCode.INVALID_NUMERIC,
+        ),
+        (
+            b'{"symbol":"BTCUSDT","openInterest":"-1","time":1786449600000}',
+            BinanceShadowErrorCode.INVALID_NUMERIC,
+        ),
+        (
+            b'{"symbol":"BTCUSDT","openInterest":"1.5","time":"bad"}',
+            BinanceShadowErrorCode.INVALID_TIMESTAMP,
+        ),
+    ),
+)
+def test_open_interest_validation_errors_precede_observation(adapter, payload, code):
+    with pytest.raises(BinanceShadowAdapterError) as captured:
+        adapter.prepare_open_interest(
+            payload,
+            symbol="BTCUSDT",
+            received_at=NOW,
+            coverage_inputs=coverage("binance:fapi:v1:openInterest"),
+        )
+    assert captured.value.code is code
+
+
+def test_open_interest_hist_is_bytes_preserving_ascending_and_unit_unknown(
+    adapter,
+):
+    payload = raw_open_interest_hist()
+    prepared = adapter.prepare_open_interest_hist(
+        payload,
+        symbol="BTCUSDT",
+        period="1h",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+    )
+    replay = adapter.prepare_open_interest_hist(
+        payload,
+        symbol="BTCUSDT",
+        period="1h",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+    )
+    result = prepared.normalizer.normalize(prepared.observation)
+    value = result.evidence.value
+
+    assert prepared.observation == replay.observation
+    assert result == replay.normalizer.normalize(replay.observation)
+    assert prepared.observation.raw_payload == payload
+    assert prepared.observation.raw_record_id.endswith(f"btcusdt:1h:{NOW_MS}")
+    assert value["metric"] == "open_interest_hist"
+    assert value["period"] == "1h"
+    assert len(value["rows"]) == 2
+    for row in value["rows"]:
+        assert row["source_field"] == "openInterestHist"
+        assert row["sum_open_interest_unit_status"] == "unknown"
+        assert row["sum_open_interest_value_unit_status"] == "unknown"
+        assert isinstance(row["sum_open_interest"], str)
+        assert isinstance(row["sum_open_interest_value"], str)
+    assert value["rows"][0]["sum_open_interest"] == "100.0"
+    assert value["rows"][0]["sum_open_interest_value"] == "6000000.0"
+    assert value["rows"][1]["sum_open_interest"] == "120.5"
+    assert value["rows"][1]["sum_open_interest_value"] == "7240000.25"
+    assert value["rows"][1]["period_end_timestamp"] == "2026-08-11T12:00:00.000000Z"
+    assert result.evidence.event_time == NOW
+    assert result.evidence.source_count == 2
+    assert result.transformation_name == BINANCE_OPEN_INTEREST_HIST_NORMALIZER_NAME
+    assert result.transformation_version == BINANCE_SHADOW_NORMALIZER_VERSION
+
+
+@pytest.mark.parametrize(
+    "period",
+    ("5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"),
+)
+def test_open_interest_hist_documented_periods_are_accepted(adapter, period):
+    prepared = adapter.prepare_open_interest_hist(
+        raw_open_interest_hist(),
+        symbol="BTCUSDT",
+        period=period,
+        received_at=NOW,
+        coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+    )
+    result = prepared.normalizer.normalize(prepared.observation)
+    assert result.evidence.value["period"] == period
+
+
+def test_open_interest_hist_rejects_unknown_period(adapter):
+    with pytest.raises(BinanceShadowAdapterError) as captured:
+        adapter.prepare_open_interest_hist(
+            raw_open_interest_hist(),
+            symbol="BTCUSDT",
+            period="3h",
+            received_at=NOW,
+            coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+        )
+    assert captured.value.code is BinanceShadowErrorCode.INVALID_PERIOD
+
+
+def test_open_interest_evidence_has_no_quantity_object_and_cannot_be_converted(
+    adapter,
+):
+    from backend.domain.units import CanonicalQuantity, to_quote_notional
+
+    current = adapter.prepare_open_interest(
+        OPEN_INTEREST_BYTES,
+        symbol="BTCUSDT",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:fapi:v1:openInterest"),
+    )
+    current_value = current.normalizer.normalize(current.observation).evidence.value
+    hist = adapter.prepare_open_interest_hist(
+        raw_open_interest_hist(),
+        symbol="BTCUSDT",
+        period="1h",
+        received_at=NOW,
+        coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+    )
+    hist_value = hist.normalizer.normalize(hist.observation).evidence.value
+
+    assert current_value["open_interest"] == "243978.500"
+    assert isinstance(current_value["open_interest"], str)
+    assert "unit" not in current_value["open_interest"]
+    assert "value" not in current_value["open_interest"]
+    row = hist_value["rows"][0]
+    assert row["sum_open_interest"] == "100.0"
+    assert isinstance(row["sum_open_interest"], str)
+    assert "unit" not in row["sum_open_interest"]
+    assert "unit" not in row["sum_open_interest_value"]
+
+    with pytest.raises(TypeError):
+        CanonicalQuantity.from_dict(current_value["open_interest"])
+    with pytest.raises(TypeError):
+        to_quote_notional(current_value["open_interest"])
+    with pytest.raises(TypeError):
+        to_quote_notional(row["sum_open_interest"])
+
+
+@pytest.mark.parametrize(
+    ("rows", "code"),
+    (
+        (None, BinanceShadowErrorCode.INVALID_STRUCTURE),
+        ([], BinanceShadowErrorCode.INVALID_STRUCTURE),
+        ([{}], BinanceShadowErrorCode.INVALID_STRUCTURE),
+        (
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "sumOpenInterest": "120.5",
+                    "sumOpenInterestValue": "7240000.25",
+                    "timestamp": NOW_MS,
+                },
+                {
+                    "symbol": "BTCUSDT",
+                    "sumOpenInterest": "100.0",
+                    "sumOpenInterestValue": "6000000.0",
+                    "timestamp": NOW_MS - 3_600_000,
+                },
+            ],
+            BinanceShadowErrorCode.INVALID_TIMESTAMP,
+        ),
+        (
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "sumOpenInterest": "100.0",
+                    "sumOpenInterestValue": "6000000.0",
+                    "timestamp": "bad",
+                }
+            ],
+            BinanceShadowErrorCode.INVALID_TIMESTAMP,
+        ),
+        (
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "sumOpenInterest": "100.0",
+                    "sumOpenInterestValue": "6000000.0",
+                    "timestamp": -1,
+                }
+            ],
+            BinanceShadowErrorCode.INVALID_TIMESTAMP,
+        ),
+        (
+            [
+                {
+                    "symbol": "NOTUSDT",
+                    "sumOpenInterest": "100.0",
+                    "sumOpenInterestValue": "6000000.0",
+                    "timestamp": NOW_MS - 3_600_000,
+                }
+            ],
+            BinanceShadowErrorCode.INVALID_IDENTITY,
+        ),
+        (
+            [
+                {
+                    "symbol": "BTCUSDT",
+                    "sumOpenInterest": "-1",
+                    "sumOpenInterestValue": "6000000.0",
+                    "timestamp": NOW_MS - 3_600_000,
+                }
+            ],
+            BinanceShadowErrorCode.INVALID_NUMERIC,
+        ),
+    ),
+)
+def test_open_interest_hist_validation_rejects_shape_temporal_and_numeric(
+    adapter,
+    rows,
+    code,
+):
+    payload = (
+        b"{}"
+        if rows is None
+        else json.dumps(rows, separators=(",", ":")).encode("utf-8")
+    )
+    with pytest.raises(BinanceShadowAdapterError) as captured:
+        adapter.prepare_open_interest_hist(
+            payload,
+            symbol="BTCUSDT",
+            period="1h",
+            received_at=NOW,
+            coverage_inputs=coverage("binance:futures:data:openInterestHist"),
+        )
+    assert captured.value.code is code

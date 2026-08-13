@@ -10,6 +10,12 @@ from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from backend.domain.book import (
+    BookIntegrityTracker,
+    BookSequenceUpdate,
+    BookUpdateAction,
+    BookUpdateKind,
+)
 from backend.domain.capability import (
     CapabilityIdentity,
     CapabilityRegistry,
@@ -34,10 +40,45 @@ from backend.ingestion import (
 BINANCE_TICKER_NORMALIZER_NAME = "binance_futures_ticker_24hr_normalizer"
 BINANCE_KLINE_NORMALIZER_NAME = "binance_futures_kline_normalizer"
 BINANCE_FUNDING_NORMALIZER_NAME = "binance_futures_funding_rate_normalizer"
+BINANCE_OPEN_INTEREST_NORMALIZER_NAME = "binance_futures_open_interest_normalizer"
+BINANCE_OPEN_INTEREST_HIST_NORMALIZER_NAME = (
+    "binance_futures_open_interest_hist_normalizer"
+)
+BINANCE_LIQUIDATION_WS_NORMALIZER_NAME = "binance_futures_liquidation_ws_normalizer"
+BINANCE_MARK_PRICE_NORMALIZER_NAME = "binance_futures_premium_index_normalizer"
+BINANCE_ORDER_BOOK_NORMALIZER_NAME = "binance_futures_depth_normalizer"
 BINANCE_SHADOW_NORMALIZER_VERSION = "1.0"
 BINANCE_TICKER_SOURCE = "binance:fapi:v1:ticker_24hr"
 BINANCE_KLINE_SOURCE = "binance:fapi:v1:klines"
 BINANCE_FUNDING_SOURCE = "binance:fapi:v1:fundingRate"
+BINANCE_OPEN_INTEREST_SOURCE = "binance:fapi:v1:openInterest"
+BINANCE_OPEN_INTEREST_HIST_SOURCE = "binance:futures:data:openInterestHist"
+BINANCE_MARK_PRICE_SOURCE = "binance:fapi:v1:premiumIndex"
+BINANCE_ORDER_BOOK_SOURCE = "binance:fapi:v1:depth"
+# Documented USD-M futures depth request limits (GET /fapi/v1/depth).
+BINANCE_DEPTH_LIMITS = frozenset({5, 10, 20, 50, 100, 500, 1000})
+# Public liquidation data is delivered only over the USD-M WebSocket
+# forceOrder stream (all-symbol !forceOrder@arr and <symbol>@forceOrder).
+# The former REST paths (/fapi/v1/allForceOrders, /futures/data/forceOrderHist)
+# were verified HTTP 404 on the live public API (P0-LIQ-LIVE-01) and are
+# therefore NOT declared as sources.
+BINANCE_LIQUIDATION_WS_SOURCE = "binance:fstream:forceOrder"
+# Documented USD-M futures force-order status values.
+BINANCE_FORCE_ORDER_STATUSES = frozenset(
+    {"NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED"}
+)
+# Documented USD-M futures open-interest-history periods.
+BINANCE_OPEN_INTEREST_PERIODS = (
+    "5m",
+    "15m",
+    "30m",
+    "1h",
+    "2h",
+    "4h",
+    "6h",
+    "12h",
+    "1d",
+)
 _MACHINE_ID = re.compile(r"^[a-z0-9][a-z0-9._:/-]*$")
 _UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
@@ -51,6 +92,7 @@ class BinanceShadowErrorCode(str, Enum):
     INVALID_TIMESTAMP = "invalid-timestamp"
     INVALID_IDENTITY = "invalid-identity"
     INVALID_INTERVAL = "invalid-interval"
+    INVALID_PERIOD = "invalid-period"
 
 
 class BinanceShadowAdapterError(ValueError):
@@ -321,6 +363,280 @@ class BinancePublicRestShadowAdapter:
             BinanceFundingRateNormalizer(interval),
         )
 
+    def prepare_open_interest(
+        self,
+        raw_payload: bytes,
+        *,
+        symbol: str,
+        received_at: datetime,
+        coverage_inputs: tuple[CoverageInput, ...],
+    ) -> BinancePreparedShadowIngestion:
+        """Prepare a current-OI observation without requiring SUPPORTED status.
+
+        The ``open_interest`` capability remains UNSUPPORTED; this prepares the
+        deterministic adapter-level representation only. The shadow pipeline
+        will persist RAW and then stop with CAPABILITY_UNSUPPORTED until
+        onboarding evidence exists.
+        """
+
+        canonical_received_at = _required_utc(received_at, "received_at")
+        payload = _parse_open_interest(raw_payload)
+        instrument = self._resolve(symbol)
+        _validate_open_interest_fields(payload, instrument)
+        transaction_time = binance_millis_to_utc(payload["time"], "time")
+        observation = SourceObservation(
+            raw_record_id=(
+                "raw:binance:perpetual:open_interest:"
+                f"{instrument.venue_symbol.casefold()}:{payload['time']}"
+            ),
+            raw_payload=raw_payload,
+            media_type="application/json",
+            source=BINANCE_OPEN_INTEREST_SOURCE,
+            venue="binance",
+            capability=CapabilityIdentity(
+                "binance",
+                MarketType.PERPETUAL,
+                "open_interest",
+            ),
+            received_at=canonical_received_at,
+            source_schema_version="binance-fapi-open-interest-v1",
+            coverage_inputs=coverage_inputs,
+            instrument=instrument,
+            source_event_time=transaction_time,
+            source_available_at=canonical_received_at,
+        )
+        return BinancePreparedShadowIngestion(
+            observation,
+            BinanceOpenInterestNormalizer(),
+        )
+
+    def prepare_open_interest_hist(
+        self,
+        raw_payload: bytes,
+        *,
+        symbol: str,
+        period: str,
+        received_at: datetime,
+        coverage_inputs: tuple[CoverageInput, ...],
+    ) -> BinancePreparedShadowIngestion:
+        """Prepare a historical-OI observation without requiring SUPPORTED status.
+
+        Same capability boundary as ``prepare_open_interest``; the pipeline
+        keeps ``open_interest`` UNSUPPORTED.
+
+        Rows must arrive in ascending timestamp order; the last row is the
+        period end. Binance natively returns newest-first, so transports must
+        reorder before preparing.
+        """
+
+        canonical_received_at = _required_utc(received_at, "received_at")
+        canonical_period = _machine_id(period, "period")
+        if canonical_period not in BINANCE_OPEN_INTEREST_PERIODS:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_PERIOD,
+                period,
+            )
+        rows = _parse_open_interest_hist(raw_payload)
+        instrument = self._resolve(symbol)
+        _validate_open_interest_hist_fields(rows, instrument)
+        period_end = binance_millis_to_utc(rows[-1]["timestamp"], "timestamp")
+        observation = SourceObservation(
+            raw_record_id=(
+                "raw:binance:perpetual:open_interest_hist:"
+                f"{instrument.venue_symbol.casefold()}:{canonical_period}:"
+                f"{rows[-1]['timestamp']}"
+            ),
+            raw_payload=raw_payload,
+            media_type="application/json",
+            source=BINANCE_OPEN_INTEREST_HIST_SOURCE,
+            venue="binance",
+            capability=CapabilityIdentity(
+                "binance",
+                MarketType.PERPETUAL,
+                "open_interest",
+            ),
+            received_at=canonical_received_at,
+            source_schema_version="binance-futures-open-interest-hist-v1",
+            coverage_inputs=coverage_inputs,
+            instrument=instrument,
+            source_event_time=period_end,
+            source_available_at=canonical_received_at,
+        )
+        return BinancePreparedShadowIngestion(
+            observation,
+            BinanceOpenInterestHistNormalizer(canonical_period),
+        )
+
+    def prepare_premium_index(
+        self,
+        raw_payload: bytes,
+        *,
+        symbol: str,
+        interval: BinanceFundingIntervalDeclaration,
+        received_at: datetime,
+        coverage_inputs: tuple[CoverageInput, ...],
+    ) -> BinancePreparedShadowIngestion:
+        """Prepare a premium-index observation for the SUPPORTED mark_price capability.
+
+        Requires ``mark_price`` to be SUPPORTED and pins the funding-rate unit
+        to the explicit per-symbol funding interval declaration (the same
+        declaration mechanism the funding_rate capability uses).
+        """
+
+        capability = self.require_supported_metric("mark_price")
+        canonical_received_at = _required_utc(received_at, "received_at")
+        if not isinstance(interval, BinanceFundingIntervalDeclaration):
+            raise TypeError("interval must be a BinanceFundingIntervalDeclaration")
+        payload = _parse_premium_index(raw_payload)
+        instrument = self._resolve(symbol)
+        if interval.symbol != instrument.venue_symbol:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_IDENTITY,
+                "premium-index funding interval symbol",
+            )
+        _validate_premium_index_fields(payload, instrument, interval)
+        transaction_time = binance_millis_to_utc(payload["time"], "time")
+        observation = SourceObservation(
+            raw_record_id=(
+                "raw:binance:perpetual:mark_price:"
+                f"{instrument.venue_symbol.casefold()}:{payload['time']}"
+            ),
+            raw_payload=raw_payload,
+            media_type="application/json",
+            source=BINANCE_MARK_PRICE_SOURCE,
+            venue="binance",
+            capability=capability,
+            received_at=canonical_received_at,
+            source_schema_version="binance-fapi-premium-index-v1",
+            coverage_inputs=coverage_inputs,
+            instrument=instrument,
+            source_event_time=transaction_time,
+            source_available_at=canonical_received_at,
+        )
+        return BinancePreparedShadowIngestion(
+            observation,
+            BinanceMarkPriceNormalizer(interval),
+        )
+
+    def prepare_order_book(
+        self,
+        raw_payload: bytes,
+        *,
+        symbol: str,
+        limit: int,
+        received_at: datetime,
+        coverage_inputs: tuple[CoverageInput, ...],
+    ) -> BinancePreparedShadowIngestion:
+        """Prepare a depth-snapshot observation without requiring SUPPORTED status.
+
+        The ``order_book`` capability remains UNSUPPORTED; this prepares the
+        deterministic adapter-level representation only. The shadow pipeline
+        will persist RAW and then stop with CAPABILITY_UNSUPPORTED until
+        onboarding evidence exists. The REST depth snapshot carries no
+        exchange event timestamp, so source_event_time stays None (no
+        invented exchange timestamp) and the normalizer uses the receipt time
+        as an explicit conservative proxy.
+        """
+
+        canonical_received_at = _required_utc(received_at, "received_at")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError("limit must be an integer")
+        if limit not in BINANCE_DEPTH_LIMITS:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_INTERVAL,
+                "depth limit",
+            )
+        payload = _parse_depth(raw_payload)
+        instrument = self._resolve(symbol)
+        _validate_depth_fields(payload)
+        snapshot = BookSequenceUpdate(
+            BookUpdateKind.SNAPSHOT,
+            payload["lastUpdateId"],
+            payload["lastUpdateId"],
+        )
+        result = BookIntegrityTracker().apply(snapshot)
+        if result.action is not BookUpdateAction.APPLIED:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "depth snapshot rejected by book integrity tracker",
+            )
+        observation = SourceObservation(
+            raw_record_id=(
+                "raw:binance:perpetual:order_book:"
+                f"{instrument.venue_symbol.casefold()}:{payload['lastUpdateId']}"
+            ),
+            raw_payload=raw_payload,
+            media_type="application/json",
+            source=BINANCE_ORDER_BOOK_SOURCE,
+            venue="binance",
+            capability=CapabilityIdentity(
+                "binance",
+                MarketType.PERPETUAL,
+                "order_book",
+            ),
+            received_at=canonical_received_at,
+            source_schema_version="binance-fapi-depth-v1",
+            coverage_inputs=coverage_inputs,
+            instrument=instrument,
+            source_event_time=None,
+            source_available_at=canonical_received_at,
+        )
+        return BinancePreparedShadowIngestion(
+            observation,
+            BinanceOrderBookNormalizer(limit),
+        )
+
+    def prepare_liquidation_ws(
+        self,
+        raw_payload: bytes,
+        *,
+        symbol: str,
+        received_at: datetime,
+        coverage_inputs: tuple[CoverageInput, ...],
+    ) -> BinancePreparedShadowIngestion:
+        """Prepare a WS forceOrder observation without requiring SUPPORTED status.
+
+        The ``liquidations`` capability remains UNSUPPORTED; this prepares the
+        deterministic adapter-level representation only. The shadow pipeline
+        will persist RAW and then stop with CAPABILITY_UNSUPPORTED until
+        onboarding evidence exists.
+
+        The payload is a single forceOrder WS event (``<symbol>@forceOrder``)
+        or a non-empty array of events (``!forceOrder@arr``). Rows are
+        canonicalized oldest -> newest; the last row is the newest event.
+        """
+
+        canonical_received_at = _required_utc(received_at, "received_at")
+        rows = _parse_liquidation_ws_envelope(raw_payload)
+        instrument = self._resolve(symbol)
+        _validate_liquidation_fields(rows, instrument)
+        newest_time = binance_millis_to_utc(rows[-1]["time"], "time")
+        observation = SourceObservation(
+            raw_record_id=(
+                "raw:binance:perpetual:liquidations:"
+                f"{instrument.venue_symbol.casefold()}:{rows[-1]['time']}"
+            ),
+            raw_payload=raw_payload,
+            media_type="application/json",
+            source=BINANCE_LIQUIDATION_WS_SOURCE,
+            venue="binance",
+            capability=CapabilityIdentity(
+                "binance",
+                MarketType.PERPETUAL,
+                "liquidations",
+            ),
+            received_at=canonical_received_at,
+            source_schema_version="binance-fstream-force-order-v1",
+            coverage_inputs=coverage_inputs,
+            instrument=instrument,
+            source_event_time=newest_time,
+            source_available_at=canonical_received_at,
+        )
+        return BinancePreparedShadowIngestion(
+            observation,
+            BinanceLiquidationWSShadowNormalizer(),
+        )
+
     def _resolve(self, symbol: str) -> InstrumentIdentity:
         instrument = self.resolver.resolve(symbol, MarketType.PERPETUAL)
         if instrument is None:
@@ -558,6 +874,436 @@ class BinanceFundingRateNormalizer:
         )
 
 
+class BinanceOpenInterestNormalizer:
+    """Normalize one current-OI observation with an explicit unknown unit."""
+
+    def normalize(self, observation: SourceObservation) -> NormalizationResult:
+        _require_metric(observation, "open_interest", BINANCE_OPEN_INTEREST_SOURCE)
+        payload = _parse_open_interest(observation.raw_payload)
+        _require_symbol_matches(observation, payload["symbol"])
+        _validate_open_interest_fields(payload, observation.instrument)
+        instrument = observation.instrument
+        transaction_time = binance_millis_to_utc(payload["time"], "time")
+        value = {
+            "metric": "open_interest",
+            "instrument": instrument.to_dict(),
+            "open_interest": _source_native_quantity(
+                payload["openInterest"],
+                "openInterest",
+            ),
+            "source_field": "openInterest",
+            "source_unit_status": "unknown",
+            "transaction_time": serialize_timestamp(
+                transaction_time,
+                "time",
+            ),
+        }
+        freshness_ms = max(
+            0,
+            int((observation.received_at - transaction_time).total_seconds() * 1000),
+        )
+        evidence = EvidenceEnvelope(
+            value=value,
+            event_time=transaction_time,
+            available_at=observation.received_at,
+            received_at=observation.received_at,
+            source=observation.source,
+            venue=observation.venue,
+            source_count=1,
+            freshness_ms=freshness_ms,
+            quality_score=1.0,
+            coverage_score=1.0,
+            status=EvidenceStatus.FRESH,
+        )
+        return _normalization_result(
+            observation,
+            evidence,
+            BINANCE_OPEN_INTEREST_NORMALIZER_NAME,
+        )
+
+
+class BinanceOpenInterestHistNormalizer:
+    """Normalize historical open-interest rows with explicit unknown units."""
+
+    def __init__(self, period: str) -> None:
+        self.period = _machine_id(period, "period")
+        if self.period not in BINANCE_OPEN_INTEREST_PERIODS:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_PERIOD,
+                period,
+            )
+
+    def normalize(self, observation: SourceObservation) -> NormalizationResult:
+        _require_metric(observation, "open_interest", BINANCE_OPEN_INTEREST_HIST_SOURCE)
+        rows = _parse_open_interest_hist(observation.raw_payload)
+        _require_symbol_matches(observation, rows[-1]["symbol"])
+        _validate_open_interest_hist_fields(rows, observation.instrument)
+        instrument = observation.instrument
+        period_end = binance_millis_to_utc(rows[-1]["timestamp"], "timestamp")
+        normalized_rows = []
+        for row in rows:
+            normalized_rows.append(
+                {
+                    "sum_open_interest": _source_native_quantity(
+                        row["sumOpenInterest"],
+                        "sumOpenInterest",
+                    ),
+                    "sum_open_interest_unit_status": "unknown",
+                    "sum_open_interest_value": _source_native_quantity(
+                        row["sumOpenInterestValue"],
+                        "sumOpenInterestValue",
+                    ),
+                    "sum_open_interest_value_unit_status": "unknown",
+                    "period": self.period,
+                    "period_end_timestamp": serialize_timestamp(
+                        binance_millis_to_utc(row["timestamp"], "timestamp"),
+                        "timestamp",
+                    ),
+                    "source_field": "openInterestHist",
+                }
+            )
+        value = {
+            "metric": "open_interest_hist",
+            "instrument": instrument.to_dict(),
+            "period": self.period,
+            "rows": normalized_rows,
+        }
+        freshness_ms = max(
+            0,
+            int((observation.received_at - period_end).total_seconds() * 1000),
+        )
+        evidence = EvidenceEnvelope(
+            value=value,
+            event_time=period_end,
+            available_at=observation.received_at,
+            received_at=observation.received_at,
+            source=observation.source,
+            venue=observation.venue,
+            source_count=len(rows),
+            freshness_ms=freshness_ms,
+            quality_score=1.0,
+            coverage_score=1.0,
+            status=EvidenceStatus.FRESH,
+        )
+        return _normalization_result(
+            observation,
+            evidence,
+            BINANCE_OPEN_INTEREST_HIST_NORMALIZER_NAME,
+        )
+
+
+class BinanceMarkPriceNormalizer:
+    """Normalize one premium-index observation with typed canonical units.
+
+    markPrice/indexPrice/estimatedSettlePrice are typed as
+    CanonicalUnit.PRICE (quote per base); lastFundingRate is typed as
+    CanonicalUnit.RATE pinned to the explicit funding-interval declaration
+    (negatives allowed). RAW bytes remain authoritative and unchanged; no
+    basis spread or derived calculations are produced.
+    """
+
+    def __init__(self, interval: BinanceFundingIntervalDeclaration) -> None:
+        if not isinstance(interval, BinanceFundingIntervalDeclaration):
+            raise TypeError("interval must be a BinanceFundingIntervalDeclaration")
+        self.interval = interval
+
+    def normalize(self, observation: SourceObservation) -> NormalizationResult:
+        _require_metric(observation, "mark_price", BINANCE_MARK_PRICE_SOURCE)
+        payload = _parse_premium_index(observation.raw_payload)
+        _require_symbol_matches(observation, payload["symbol"])
+        _validate_premium_index_fields(
+            payload,
+            observation.instrument,
+            self.interval,
+        )
+        instrument = observation.instrument
+        transaction_time = binance_millis_to_utc(payload["time"], "time")
+        next_funding_time = binance_millis_to_utc(
+            payload["nextFundingTime"],
+            "nextFundingTime",
+        )
+        value = {
+            "metric": "mark_price",
+            "instrument": instrument.to_dict(),
+            "mark_price": _positive_price(
+                payload["markPrice"],
+                instrument,
+                "markPrice",
+            ),
+            "index_price": _positive_price(
+                payload["indexPrice"],
+                instrument,
+                "indexPrice",
+            ),
+            "estimated_settle_price": _positive_price(
+                payload["estimatedSettlePrice"],
+                instrument,
+                "estimatedSettlePrice",
+            ),
+            "last_funding_rate": _quantity(
+                payload["lastFundingRate"],
+                CanonicalUnit.rate(self.interval.interval_seconds),
+                "lastFundingRate",
+                allow_negative=True,
+            ),
+            "interval_declaration": self.interval.to_dict(),
+            "next_funding_time": serialize_timestamp(
+                next_funding_time,
+                "nextFundingTime",
+            ),
+            "transaction_time": serialize_timestamp(
+                transaction_time,
+                "time",
+            ),
+            "source_field": "premiumIndex",
+            "semantic_scope": (
+                "observed source snapshot only; no basis spread or derived "
+                "calculations"
+            ),
+        }
+        freshness_ms = max(
+            0,
+            int(
+                (observation.received_at - transaction_time).total_seconds()
+                * 1000
+            ),
+        )
+        evidence = EvidenceEnvelope(
+            value=value,
+            event_time=transaction_time,
+            available_at=observation.received_at,
+            received_at=observation.received_at,
+            source=observation.source,
+            venue=observation.venue,
+            source_count=1,
+            freshness_ms=freshness_ms,
+            quality_score=1.0,
+            coverage_score=1.0,
+            status=EvidenceStatus.FRESH,
+        )
+        return _normalization_result(
+            observation,
+            evidence,
+            BINANCE_MARK_PRICE_NORMALIZER_NAME,
+        )
+
+
+class BinanceOrderBookNormalizer:
+    """Normalize one REST depth snapshot with source-native price levels.
+
+    Level prices/quantities are preserved as source decimal strings; no
+    aggregation, sorting, imbalance, notional-depth or liquidity metrics are
+    produced. The REST snapshot carries no exchange event timestamp, so
+    ``event_time_semantics`` explicitly records that the receipt time is used
+    as the conservative proxy and no exchange timestamp is invented.
+    """
+
+    def __init__(self, limit: int) -> None:
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise TypeError("limit must be an integer")
+        if limit not in BINANCE_DEPTH_LIMITS:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_INTERVAL,
+                "depth limit",
+            )
+        self.limit = limit
+
+    def normalize(self, observation: SourceObservation) -> NormalizationResult:
+        _require_metric(observation, "order_book", BINANCE_ORDER_BOOK_SOURCE)
+        payload = _parse_depth(observation.raw_payload)
+        _validate_depth_fields(payload)
+        instrument = observation.instrument
+        snapshot = BookSequenceUpdate(
+            BookUpdateKind.SNAPSHOT,
+            payload["lastUpdateId"],
+            payload["lastUpdateId"],
+        )
+        tracker = BookIntegrityTracker()
+        integrity = tracker.apply(snapshot)
+        price_unit = CanonicalUnit.price(instrument.base_asset, instrument.quote_asset)
+        quantity_unit = CanonicalUnit.base_quantity(instrument.base_asset)
+        bids = [_typed_depth_level(level, "bid", price_unit, quantity_unit) for level in payload["bids"]]
+        asks = [_typed_depth_level(level, "ask", price_unit, quantity_unit) for level in payload["asks"]]
+        value = {
+            "metric": "order_book",
+            "instrument": instrument.to_dict(),
+            "source_field": "depth",
+            "requested_limit": self.limit,
+            "last_update_id": payload["lastUpdateId"],
+            "snapshot_semantics": "rest-snapshot",
+            "sequence_integrity": {
+                "action": integrity.action.value,
+                "state": integrity.state.value,
+                "last_update_id": integrity.last_update_id,
+                "reason": integrity.reason.value,
+            },
+            "bids": bids,
+            "asks": asks,
+            "depth_level_count": len(bids) + len(asks),
+            "unit_semantics": {
+                "price": (
+                    f"quote ({instrument.quote_asset}) per base "
+                    f"({instrument.base_asset})"
+                ),
+                "quantity": f"base asset ({instrument.base_asset})",
+            },
+            "event_time_semantics": (
+                "not-available-from-source; receipt time used as conservative "
+                "proxy, no exchange timestamp invented"
+            ),
+            "semantic_scope": (
+                "source-native snapshot representation only; no imbalance, "
+                "notional-depth, liquidity, or market-impact calculations"
+            ),
+        }
+        proxy_time = observation.received_at
+        evidence = EvidenceEnvelope(
+            value=value,
+            event_time=proxy_time,
+            available_at=observation.received_at,
+            received_at=observation.received_at,
+            source=observation.source,
+            venue=observation.venue,
+            source_count=1,
+            freshness_ms=0,
+            quality_score=1.0,
+            coverage_score=1.0,
+            status=EvidenceStatus.FRESH,
+        )
+        return _normalization_result(
+            observation,
+            evidence,
+            BINANCE_ORDER_BOOK_NORMALIZER_NAME,
+        )
+
+
+def _typed_depth_level(level, side, price_unit, quantity_unit):
+    price = _source_native_quantity(level[0], f"{side} price")
+    quantity = _source_native_quantity(level[1], f"{side} quantity")
+    return {
+        "price": CanonicalQuantity(price, price_unit).to_dict(),
+        "quantity": CanonicalQuantity(quantity, quantity_unit).to_dict(),
+    }
+
+
+class BinanceLiquidationWSShadowNormalizer:
+    """Normalize one WS forceOrder observation with source-native fields."""
+
+    def normalize(self, observation: SourceObservation) -> NormalizationResult:
+        _require_metric(observation, "liquidations", BINANCE_LIQUIDATION_WS_SOURCE)
+        value, newest_time, source_count = _normalized_liquidation_value(
+            observation,
+            metric="liquidations",
+            semantic_scope=(
+                "observed WS force-order execution events only; "
+                "no severity inference, no invented calculations"
+            ),
+            provider_retention=(
+                "forceOrder WS stream: real-time events only; "
+                "no REST history exists on the public API"
+            ),
+        )
+        evidence = _liquidation_evidence(
+            observation,
+            value,
+            newest_time,
+            source_count,
+        )
+        return _normalization_result(
+            observation,
+            evidence,
+            BINANCE_LIQUIDATION_WS_NORMALIZER_NAME,
+        )
+
+
+def _normalized_liquidation_value(
+    observation: SourceObservation,
+    *,
+    metric: str,
+    semantic_scope: str,
+    provider_retention: str,
+) -> tuple[dict[str, Any], datetime, int]:
+    """Build the shared source-native liquidation value projection."""
+
+    rows = _parse_liquidation_ws_envelope(observation.raw_payload)
+    _require_symbol_matches(observation, rows[-1]["symbol"])
+    _validate_liquidation_fields(rows, observation.instrument)
+    instrument = observation.instrument
+    newest_time = binance_millis_to_utc(rows[-1]["time"], "time")
+    normalized_rows = [
+        {
+            "symbol": row["symbol"],
+            "price": _source_native_quantity(row["price"], "price"),
+            "orig_qty": _source_native_quantity(row["origQty"], "origQty"),
+            "executed_qty": _source_native_quantity(
+                row["executedQty"],
+                "executedQty",
+            ),
+            "average_price": _source_native_quantity(
+                row["averagePrice"],
+                "averagePrice",
+            ),
+            "status": row["status"],
+            "event_time": serialize_timestamp(
+                binance_millis_to_utc(row["time"], "time"),
+                "time",
+            ),
+        }
+        for row in rows
+    ]
+    value = {
+        "metric": metric,
+        "instrument": instrument.to_dict(),
+        "semantic_scope": semantic_scope,
+        "unit_semantics": {
+            "price": (
+                f"quote ({instrument.quote_asset}) per base "
+                f"({instrument.base_asset})"
+            ),
+            "orig_qty": f"base asset ({instrument.base_asset})",
+            "executed_qty": f"base asset ({instrument.base_asset})",
+            "average_price": (
+                f"quote ({instrument.quote_asset}) per base "
+                f"({instrument.base_asset})"
+            ),
+        },
+        "retention": {
+            "provider_advertised": provider_retention,
+            "availability": (
+                "provider-advertised retention, not a guaranteed "
+                "availability claim"
+            ),
+        },
+        "rows": normalized_rows,
+    }
+    return value, newest_time, len(rows)
+
+
+def _liquidation_evidence(
+    observation: SourceObservation,
+    value: dict[str, Any],
+    newest_time: datetime,
+    source_count: int,
+) -> EvidenceEnvelope:
+    freshness_ms = max(
+        0,
+        int((observation.received_at - newest_time).total_seconds() * 1000),
+    )
+    return EvidenceEnvelope(
+        value=value,
+        event_time=newest_time,
+        available_at=observation.received_at,
+        received_at=observation.received_at,
+        source=observation.source,
+        venue=observation.venue,
+        source_count=source_count,
+        freshness_ms=freshness_ms,
+        quality_score=1.0,
+        coverage_score=1.0,
+        status=EvidenceStatus.FRESH,
+    )
+
+
 def binance_millis_to_utc(value: Any, field_name: str) -> datetime:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise BinanceShadowAdapterError(
@@ -595,6 +1341,42 @@ _TICKER_FIELDS = {
     "lastId",
     "count",
 }
+
+_OPEN_INTEREST_FIELDS = {
+    "symbol",
+    "openInterest",
+    "time",
+}
+
+_OPEN_INTEREST_HIST_FIELDS = {
+    "symbol",
+    "sumOpenInterest",
+    "sumOpenInterestValue",
+    "timestamp",
+}
+
+# The documented ``interestRate`` response field is deliberately not
+# projected: the onboarding scope preserves exactly these fields. The raw
+# payload bytes always retain interestRate when present.
+_MARK_PRICE_FIELDS = {
+    "symbol",
+    "markPrice",
+    "indexPrice",
+    "estimatedSettlePrice",
+    "lastFundingRate",
+    "nextFundingTime",
+    "time",
+}
+
+_DEPTH_FIELDS = {
+    "lastUpdateId",
+    "bids",
+    "asks",
+}
+
+# forceOrder WS envelope fields (top level) and order-object fields.
+_WS_LIQUIDATION_EVENT_FIELDS = {"e", "E", "o"}
+_WS_LIQUIDATION_ORDER_FIELDS = {"s", "S", "o", "f", "q", "p", "ap", "X", "l", "z"}
 
 
 def _parse_json(raw_payload: bytes) -> Any:
@@ -699,6 +1481,368 @@ def _validate_funding_history(
             BinanceShadowErrorCode.INVALID_INTERVAL,
             "funding history spacing contradicts the interval declaration",
         )
+
+
+def _parse_open_interest(raw_payload: bytes) -> dict[str, Any]:
+    payload = _parse_json(raw_payload)
+    if not isinstance(payload, dict):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "open-interest payload must be an object",
+        )
+    missing = _OPEN_INTEREST_FIELDS - set(payload)
+    if missing:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "open-interest fields missing: " + ", ".join(sorted(missing)),
+        )
+    if not isinstance(payload["symbol"], str) or not payload["symbol"].strip():
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "symbol",
+        )
+    return payload
+
+
+def _parse_premium_index(raw_payload: bytes) -> dict[str, Any]:
+    payload = _parse_json(raw_payload)
+    if not isinstance(payload, dict):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "premium-index payload must be an object",
+        )
+    missing = _MARK_PRICE_FIELDS - set(payload)
+    if missing:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "premium-index fields missing: " + ", ".join(sorted(missing)),
+        )
+    if not isinstance(payload["symbol"], str) or not payload["symbol"].strip():
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "symbol",
+        )
+    return payload
+
+
+def _parse_depth(raw_payload: bytes) -> dict[str, Any]:
+    payload = _parse_json(raw_payload)
+    if not isinstance(payload, dict):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "depth payload must be an object",
+        )
+    missing = _DEPTH_FIELDS - set(payload)
+    if missing:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "depth fields missing: " + ", ".join(sorted(missing)),
+        )
+    return payload
+
+
+def _validate_depth_fields(
+    payload: dict[str, Any],
+) -> None:
+    last_update_id = payload["lastUpdateId"]
+    if (
+        isinstance(last_update_id, bool)
+        or not isinstance(last_update_id, int)
+        or last_update_id < 0
+    ):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "lastUpdateId",
+        )
+    for side in ("bids", "asks"):
+        levels = payload[side]
+        if not isinstance(levels, list) or not levels:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                f"depth {side} must be a non-empty array",
+            )
+        for level in levels:
+            if not isinstance(level, list) or len(level) != 2:
+                raise BinanceShadowAdapterError(
+                    BinanceShadowErrorCode.INVALID_STRUCTURE,
+                    f"depth {side} level must be a [price, quantity] pair",
+                )
+            _positive_quantity(level[0], f"{side} price")
+            _source_native_quantity(level[1], f"{side} quantity")
+
+
+def _positive_quantity(value: Any, field_name: str) -> str:
+    """Source-native quantity that must be strictly positive."""
+
+    result = _source_native_quantity(value, field_name)
+    if Decimal(result) <= 0:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_NUMERIC,
+            field_name,
+        )
+    return result
+
+
+def _validate_premium_index_fields(
+    payload: dict[str, Any],
+    instrument: InstrumentIdentity,
+    interval: BinanceFundingIntervalDeclaration,
+) -> None:
+    if (
+        not isinstance(payload["symbol"], str)
+        or payload["symbol"] != instrument.venue_symbol
+    ):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_IDENTITY,
+            "premium-index symbol",
+        )
+    if interval.symbol != instrument.venue_symbol:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_IDENTITY,
+            "premium-index funding interval symbol",
+        )
+    _positive_price(payload["markPrice"], instrument, "markPrice")
+    _positive_price(payload["indexPrice"], instrument, "indexPrice")
+    _positive_price(
+        payload["estimatedSettlePrice"],
+        instrument,
+        "estimatedSettlePrice",
+    )
+    # Funding rates are legitimately signed; negatives are accepted.
+    _quantity(
+        payload["lastFundingRate"],
+        CanonicalUnit.rate(interval.interval_seconds),
+        "lastFundingRate",
+        allow_negative=True,
+    )
+    binance_millis_to_utc(payload["nextFundingTime"], "nextFundingTime")
+    binance_millis_to_utc(payload["time"], "time")
+
+
+def _validate_open_interest_fields(
+    payload: dict[str, Any],
+    instrument: InstrumentIdentity,
+) -> None:
+    if (
+        not isinstance(payload["symbol"], str)
+        or payload["symbol"] != instrument.venue_symbol
+    ):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_IDENTITY,
+            "open-interest symbol",
+        )
+    binance_millis_to_utc(payload["time"], "time")
+    _source_native_quantity(payload["openInterest"], "openInterest")
+
+
+def _parse_open_interest_hist(raw_payload: bytes) -> list[dict[str, Any]]:
+    payload = _parse_json(raw_payload)
+    if not isinstance(payload, list) or not payload:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "open-interest history must be a non-empty array",
+        )
+    for row in payload:
+        if not isinstance(row, dict):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "open-interest history row must be an object",
+            )
+        missing = _OPEN_INTEREST_HIST_FIELDS - set(row)
+        if missing:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "open-interest history fields missing: "
+                + ", ".join(sorted(missing)),
+            )
+    return payload
+
+
+def _validate_open_interest_hist_fields(
+    rows: list[dict[str, Any]],
+    instrument: InstrumentIdentity,
+) -> None:
+    previous_millis: int | None = None
+    for row in rows:
+        if (
+            not isinstance(row["symbol"], str)
+            or row["symbol"] != instrument.venue_symbol
+        ):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_IDENTITY,
+                "open-interest history symbol",
+            )
+        _source_native_quantity(row["sumOpenInterest"], "sumOpenInterest")
+        _source_native_quantity(
+            row["sumOpenInterestValue"],
+            "sumOpenInterestValue",
+        )
+        timestamp = row["timestamp"]
+        binance_millis_to_utc(timestamp, "timestamp")
+        if previous_millis is not None and timestamp <= previous_millis:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_TIMESTAMP,
+                "open-interest history must be in ascending order",
+            )
+        previous_millis = timestamp
+
+
+def _source_native_quantity(
+    value: Any,
+    field_name: str,
+    *,
+    allow_negative: bool = False,
+) -> str:
+    """Validate a source-native quantity and return its exact lexical form.
+
+    Validation parses with Decimal (rejecting booleans, floats, NaN/infinity,
+    malformed decimals, and prohibited negative values unless
+    ``allow_negative`` is set) but serialization returns the untouched source
+    string so exact precision such as trailing zeros survives. No
+    CanonicalUnit or CanonicalQuantity is attached: the unit is unknown, not
+    dimensionless.
+    """
+
+    if isinstance(value, bool) or isinstance(value, float):
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_NUMERIC,
+            field_name,
+        )
+    if isinstance(value, str):
+        try:
+            decimal_value = Decimal(value)
+        except (InvalidOperation, ValueError) as error:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_NUMERIC,
+                field_name,
+            ) from error
+        if not decimal_value.is_finite():
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_NUMERIC,
+                field_name,
+            )
+        if not allow_negative and decimal_value < 0:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_NUMERIC,
+                field_name,
+            )
+        return value
+    if isinstance(value, int):
+        if not allow_negative and value < 0:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_NUMERIC,
+                field_name,
+            )
+        return str(value)
+    raise BinanceShadowAdapterError(
+        BinanceShadowErrorCode.INVALID_NUMERIC,
+        field_name,
+    )
+
+
+def _parse_liquidation_ws_envelope(
+    raw_payload: bytes,
+) -> list[dict[str, Any]]:
+    """Parse a forceOrder WS envelope into canonical liquidation rows.
+
+    Accepts either a single forceOrder event object (``<symbol>@forceOrder``)
+    or a non-empty array of event objects (``!forceOrder@arr``). The short WS
+    fields are mapped to the canonical liquidation row shape: s -> symbol,
+    p -> price, q -> origQty, z -> executedQty, ap -> averagePrice,
+    X -> status, and time = o.T (order trade time) preferred, falling back
+    to E (event time) when T is absent. Arrival order is preserved; the
+    shared validator enforces non-decreasing time.
+    """
+
+    payload = _parse_json(raw_payload)
+    events = payload if isinstance(payload, list) else [payload]
+    if not events:
+        raise BinanceShadowAdapterError(
+            BinanceShadowErrorCode.INVALID_STRUCTURE,
+            "forceOrder envelope must be a non-empty array",
+        )
+    rows = []
+    for event in events:
+        if not isinstance(event, dict):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "forceOrder event must be an object",
+            )
+        missing = _WS_LIQUIDATION_EVENT_FIELDS - set(event)
+        if missing:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "forceOrder event fields missing: "
+                + ", ".join(sorted(missing)),
+            )
+        if event.get("e") != "forceOrder":
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "forceOrder event type",
+            )
+        order = event.get("o")
+        if not isinstance(order, dict):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "forceOrder order object",
+            )
+        missing_order = _WS_LIQUIDATION_ORDER_FIELDS - set(order)
+        if missing_order:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "forceOrder order fields missing: "
+                + ", ".join(sorted(missing_order)),
+            )
+        rows.append(
+            {
+                "symbol": order["s"],
+                "price": order["p"],
+                "origQty": order["q"],
+                "executedQty": order["z"],
+                "averagePrice": order["ap"],
+                "status": order["X"],
+                "time": order.get("T", event.get("E")),
+            }
+        )
+    return rows
+
+
+def _validate_liquidation_fields(
+    rows: list[dict[str, Any]],
+    instrument: InstrumentIdentity,
+) -> None:
+    previous_millis: int | None = None
+    for row in rows:
+        if (
+            not isinstance(row["symbol"], str)
+            or row["symbol"] != instrument.venue_symbol
+        ):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_IDENTITY,
+                "liquidation symbol",
+            )
+        _source_native_quantity(row["price"], "price")
+        _source_native_quantity(row["origQty"], "origQty")
+        _source_native_quantity(row["executedQty"], "executedQty")
+        _source_native_quantity(row["averagePrice"], "averagePrice")
+        if (
+            not isinstance(row["status"], str)
+            or row["status"] not in BINANCE_FORCE_ORDER_STATUSES
+        ):
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_STRUCTURE,
+                "liquidation status",
+            )
+        timestamp = row["time"]
+        binance_millis_to_utc(timestamp, "time")
+        # Bursts legitimately share the same event millisecond, so only
+        # strictly decreasing order is rejected (non-decreasing allowed).
+        if previous_millis is not None and timestamp < previous_millis:
+            raise BinanceShadowAdapterError(
+                BinanceShadowErrorCode.INVALID_TIMESTAMP,
+                "liquidations must be in non-decreasing time order",
+            )
+        previous_millis = timestamp
 
 
 def _require_symbol_value(
