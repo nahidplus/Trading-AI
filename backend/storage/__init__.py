@@ -2,6 +2,7 @@
 
 from backend.storage.interfaces import (
     AppendResult,
+    CanonicalUniverseHistoryRepository,
     CompactionManifestRepository,
     InstrumentHistoryRepository,
     LineageCycleError,
@@ -29,6 +30,7 @@ from backend.storage.sqlite_core import (
 
 __all__ = [
     "AppendResult",
+    "CanonicalUniverseHistoryRepository",
     "CompactionManifestRepository",
     "InstrumentHistoryRepository",
     "LineageCycleError",

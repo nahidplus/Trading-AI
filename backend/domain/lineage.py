@@ -217,7 +217,10 @@ class LineageRecord:
         if self.reference.record_kind is RecordKind.RAW:
             if ordered_parents:
                 raise ValueError("raw lineage records must not have parents")
-        elif not ordered_parents:
+        elif not ordered_parents and not (
+            self.reference.record_kind is RecordKind.UNIVERSE_SNAPSHOT
+            and self.transformation.name == "canonical-universe.selection"
+        ):
             raise ValueError("derived lineage records require at least one parent")
 
         if self.instrument is not None and not isinstance(

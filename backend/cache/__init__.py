@@ -13,6 +13,18 @@ from backend.cache.runtime_state import (
     RuntimeStateStore,
     assess_runtime_state,
 )
+from backend.cache.universe_projection import (
+    CANONICAL_UNIVERSE_RUNTIME_ID,
+    UNIVERSE_RUNTIME_PROJECTION_SCHEMA_VERSION,
+    CanonicalUniverseHistorySource,
+    DurableCanonicalUniverseRuntimeSource,
+    build_universe_runtime_entry,
+    project_canonical_universe_snapshot,
+    project_universe_snapshot,
+    rebuild_canonical_universe_runtime_state,
+    rebuild_universe_runtime_state,
+    universe_runtime_key,
+)
 from backend.cache.redis_runtime_state import (
     REDIS_RUNTIME_STATE_SCHEMA_VERSION,
     DurableRuntimeProjectionSource,
@@ -22,9 +34,13 @@ from backend.cache.redis_runtime_state import (
 )
 
 __all__ = (
+    "CANONICAL_UNIVERSE_RUNTIME_ID",
     "DEFAULT_RUNTIME_STATE_POLICIES",
     "RUNTIME_STATE_NAMESPACE",
+    "UNIVERSE_RUNTIME_PROJECTION_SCHEMA_VERSION",
     "InvalidationMode",
+    "CanonicalUniverseHistorySource",
+    "DurableCanonicalUniverseRuntimeSource",
     "DurableRuntimeProjectionSource",
     "REDIS_RUNTIME_STATE_SCHEMA_VERSION",
     "RedisRuntimeStateStore",
@@ -37,5 +53,11 @@ __all__ = (
     "RuntimeStateStore",
     "RuntimeStateCorruptionError",
     "assess_runtime_state",
+    "build_universe_runtime_entry",
+    "project_canonical_universe_snapshot",
+    "project_universe_snapshot",
+    "rebuild_canonical_universe_runtime_state",
+    "rebuild_universe_runtime_state",
+    "universe_runtime_key",
     "rebuild_runtime_state",
 )

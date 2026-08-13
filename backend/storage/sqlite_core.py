@@ -25,6 +25,10 @@ from backend.domain.lineage import (
     UniverseSnapshot,
 )
 from backend.domain.retention import CompactionManifest, RetentionDataClass
+from backend.domain.universe import (
+    CanonicalUniverseSnapshot,
+    CanonicalUniverseSnapshotRecord,
+)
 from backend.domain.temporal import (
     canonical_utc,
     parse_timestamp,
@@ -56,6 +60,9 @@ _SCHEMA_V1_1_TABLES = _SCHEMA_V1_TABLES | {
     "phase0_instrument_history",
     "phase0_compaction_manifest",
     "phase0_compaction_source",
+}
+_CANONICAL_UNIVERSE_TABLES = {
+    "phase0_canonical_universe",
 }
 
 _CREATE_V1_STATEMENTS = (
@@ -242,7 +249,10 @@ class SQLitePhase0Database:
                     raise SQLiteSchemaError(
                         "incompatible Phase-0 SQLite schema version"
                     )
-                if table_names != _SCHEMA_V1_1_TABLES:
+                if table_names not in (
+                    _SCHEMA_V1_1_TABLES,
+                    _SCHEMA_V1_1_TABLES | _CANONICAL_UNIVERSE_TABLES,
+                ):
                     raise SQLiteSchemaError(
                         "partial, mixed, or unknown Phase-0 SQLite schema"
                     )
@@ -304,6 +314,48 @@ _LINEAGE_DATA_CLASSES = {
     RecordKind.OUTCOME: RetentionDataClass.OUTCOME,
     RecordKind.UNIVERSE_SNAPSHOT: RetentionDataClass.UNIVERSE_HISTORY,
 }
+
+
+def _canonical_universe_table_exists(connection: sqlite3.Connection) -> bool:
+    row = connection.execute(
+        """
+        SELECT 1
+        FROM sqlite_master
+        WHERE type = 'table' AND name = 'phase0_canonical_universe'
+        """
+    ).fetchone()
+    return row is not None
+
+
+def _ensure_canonical_universe_table(connection: sqlite3.Connection) -> None:
+    """Create the additive canonical table lazily without changing Phase-0 tables."""
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS phase0_canonical_universe (
+            reference_id TEXT PRIMARY KEY,
+            universe_name TEXT NOT NULL,
+            snapshot_id TEXT NOT NULL,
+            universe_version TEXT NOT NULL,
+            effective_at_us INTEGER NOT NULL,
+            available_at_us INTEGER NOT NULL,
+            created_at_us INTEGER NOT NULL,
+            payload_json TEXT NOT NULL
+        ) STRICT
+        """
+    )
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS phase0_canonical_universe_as_of_idx
+        ON phase0_canonical_universe(
+            universe_name,
+            effective_at_us,
+            available_at_us,
+            created_at_us,
+            reference_id
+        )
+        """
+    )
 
 
 def _append_catalog_entry(
@@ -758,9 +810,21 @@ class SQLiteUniverseHistoryRepository:
             raise TypeError("database must be a SQLitePhase0Database")
         self._database = database
 
-    def append(self, snapshot: UniverseSnapshot) -> AppendResult:
+    def append(
+        self,
+        snapshot: UniverseSnapshot | CanonicalUniverseSnapshotRecord | CanonicalUniverseSnapshot,
+    ) -> AppendResult:
+        if isinstance(snapshot, CanonicalUniverseSnapshotRecord):
+            return self.append_canonical(snapshot)
+        if isinstance(snapshot, CanonicalUniverseSnapshot):
+            return self.append_canonical(
+                CanonicalUniverseSnapshotRecord(snapshot=snapshot, decisions=()),
+            )
         if not isinstance(snapshot, UniverseSnapshot):
-            raise TypeError("snapshot must be a UniverseSnapshot")
+            raise TypeError(
+                "snapshot must be a UniverseSnapshot, CanonicalUniverseSnapshot, "
+                "or CanonicalUniverseSnapshotRecord"
+            )
         reference_id = snapshot.reference.canonical_id
         payload_json = snapshot.to_json()
         effective_at_us = _timestamp_to_microseconds(
@@ -873,7 +937,15 @@ class SQLiteUniverseHistoryRepository:
                 "SELECT payload_json FROM phase0_universe WHERE reference_id = ?",
                 (reference.canonical_id,),
             ).fetchone()
-        return None if row is None else UniverseSnapshot.from_json(row["payload_json"])
+        if row is not None:
+            return UniverseSnapshot.from_json(row["payload_json"])
+        return self.get_canonical(reference)
+
+    def append_snapshot(
+        self,
+        snapshot: UniverseSnapshot | CanonicalUniverseSnapshotRecord | CanonicalUniverseSnapshot,
+    ) -> AppendResult:
+        return self.append(snapshot)
 
     def list_snapshots(self) -> tuple[UniverseSnapshot, ...]:
         with self._database._connect() as connection:
@@ -911,6 +983,154 @@ class SQLiteUniverseHistoryRepository:
                 (normalized_name, as_of_us, as_of_us),
             ).fetchone()
         return None if row is None else UniverseSnapshot.from_json(row["payload_json"])
+
+    def append_canonical(self, record: CanonicalUniverseSnapshotRecord) -> AppendResult:
+        if not isinstance(record, CanonicalUniverseSnapshotRecord):
+            raise TypeError("record must be a CanonicalUniverseSnapshotRecord")
+        reference_id = record.snapshot_reference.canonical_id
+        payload_json = record.to_json()
+        effective_at_us = _timestamp_to_microseconds(record.snapshot.effective_at, "effective_at")
+        available_at_us = _timestamp_to_microseconds(record.snapshot.available_at, "available_at")
+        created_at_us = _timestamp_to_microseconds(record.snapshot.created_at, "created_at")
+        with self._database._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            _ensure_canonical_universe_table(connection)
+            lineage_record = record.lineage_record
+            if lineage_record is not None:
+                _append_lineage(connection, lineage_record)
+            _append_catalog_entry(
+                connection,
+                RetentionDataClass.UNIVERSE_HISTORY,
+                record.snapshot.snapshot_id,
+                reference_id,
+            )
+            existing = connection.execute(
+                """
+                SELECT universe_name, snapshot_id, universe_version,
+                       effective_at_us, available_at_us, created_at_us,
+                       payload_json
+                FROM phase0_canonical_universe
+                WHERE reference_id = ?
+                """,
+                (reference_id,),
+            ).fetchone()
+            expected = (
+                record.universe_name,
+                record.snapshot.snapshot_id,
+                record.snapshot.universe_version,
+                effective_at_us,
+                available_at_us,
+                created_at_us,
+                payload_json,
+            )
+            if existing is None:
+                connection.execute(
+                    """
+                    INSERT INTO phase0_canonical_universe(
+                        reference_id,
+                        universe_name,
+                        snapshot_id,
+                        universe_version,
+                        effective_at_us,
+                        available_at_us,
+                        created_at_us,
+                        payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (reference_id, *expected),
+                )
+                return AppendResult.INSERTED
+            actual = (
+                existing["universe_name"],
+                existing["snapshot_id"],
+                existing["universe_version"],
+                existing["effective_at_us"],
+                existing["available_at_us"],
+                existing["created_at_us"],
+                existing["payload_json"],
+            )
+            if actual == expected:
+                return AppendResult.ALREADY_PRESENT
+            raise StorageConflictError(reference_id)
+
+    def append_canonical_snapshot(
+        self,
+        record: CanonicalUniverseSnapshotRecord,
+    ) -> AppendResult:
+        return self.append_canonical(record)
+
+    def get_canonical(
+        self,
+        reference: LineageReference,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        if not isinstance(reference, LineageReference):
+            raise TypeError("reference must be a LineageReference")
+        with self._database._connect() as connection:
+            if not _canonical_universe_table_exists(connection):
+                return None
+            row = connection.execute(
+                "SELECT payload_json FROM phase0_canonical_universe WHERE reference_id = ?",
+                (reference.canonical_id,),
+            ).fetchone()
+        return None if row is None else CanonicalUniverseSnapshotRecord.from_json(row["payload_json"])
+
+    def get_canonical_snapshot(
+        self,
+        reference: LineageReference,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        return self.get_canonical(reference)
+
+    def list_canonical_snapshots(self) -> tuple[CanonicalUniverseSnapshotRecord, ...]:
+        with self._database._connect() as connection:
+            if not _canonical_universe_table_exists(connection):
+                return ()
+            rows = connection.execute(
+                """
+                SELECT payload_json
+                FROM phase0_canonical_universe
+                ORDER BY effective_at_us, available_at_us, created_at_us, reference_id
+                """
+            ).fetchall()
+        return tuple(CanonicalUniverseSnapshotRecord.from_json(row["payload_json"]) for row in rows)
+
+    def list_canonical(self) -> tuple[CanonicalUniverseSnapshotRecord, ...]:
+        return self.list_canonical_snapshots()
+
+    def get_canonical_as_of(
+        self,
+        universe_name: str,
+        as_of: datetime,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        if not isinstance(universe_name, str) or not universe_name.strip():
+            raise ValueError("universe_name must be a non-empty string")
+        normalized_name = universe_name.strip().casefold()
+        as_of_us = _timestamp_to_microseconds(as_of, "as_of")
+        with self._database._connect() as connection:
+            if not _canonical_universe_table_exists(connection):
+                return None
+            row = connection.execute(
+                """
+                SELECT payload_json
+                FROM phase0_canonical_universe
+                WHERE universe_name = ?
+                  AND effective_at_us <= ?
+                  AND available_at_us <= ?
+                ORDER BY effective_at_us DESC,
+                         available_at_us DESC,
+                         created_at_us DESC,
+                         reference_id DESC
+                LIMIT 1
+                """,
+                (normalized_name, as_of_us, as_of_us),
+            ).fetchone()
+        return None if row is None else CanonicalUniverseSnapshotRecord.from_json(row["payload_json"])
+
+    def get_canonical_snapshot_as_of(
+        self,
+        universe_name: str,
+        as_of: datetime,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        return self.get_canonical_as_of(universe_name, as_of)
 
 
 class SQLiteInstrumentHistoryRepository:
@@ -1173,6 +1393,7 @@ class SQLitePhase0Store:
         self.raw = SQLiteRawRecordRepository(self.database)
         self.normalized = SQLiteNormalizedEvidenceRepository(self.database)
         self.universe = SQLiteUniverseHistoryRepository(self.database)
+        self.canonical_universe = self.universe
         self.instrument_history = SQLiteInstrumentHistoryRepository(self.database)
         self.compaction_manifests = SQLiteCompactionManifestRepository(
             self.database

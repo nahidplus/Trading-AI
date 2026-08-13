@@ -16,6 +16,7 @@ from backend.domain.lineage import (
 )
 from backend.domain.instrument_history import InstrumentHistoryRecord
 from backend.domain.retention import CompactionManifest
+from backend.domain.universe import CanonicalUniverseSnapshotRecord
 
 
 class AppendResult(str, Enum):
@@ -171,6 +172,39 @@ class UniverseHistoryRepository(Protocol):
         as_of: datetime,
     ) -> UniverseSnapshot | None:
         """Return latest snapshot whose effective and knowledge times are eligible."""
+        ...
+
+
+@runtime_checkable
+class CanonicalUniverseHistoryRepository(Protocol):
+    """Durable append/read contract for rich Step-1 canonical snapshots."""
+
+    def append_canonical(
+        self,
+        record: CanonicalUniverseSnapshotRecord,
+    ) -> AppendResult:
+        """Insert once, accept exact replay, and reject conflicting content."""
+        ...
+
+    def get_canonical(
+        self,
+        reference: LineageReference,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        """Return one canonical snapshot without substituting a latest value."""
+        ...
+
+    def list_canonical_snapshots(
+        self,
+    ) -> tuple[CanonicalUniverseSnapshotRecord, ...]:
+        """Return canonical snapshots in deterministic historical order."""
+        ...
+
+    def get_canonical_as_of(
+        self,
+        universe_name: str,
+        as_of: datetime,
+    ) -> CanonicalUniverseSnapshotRecord | None:
+        """Return the latest effective and knowledge-eligible snapshot."""
         ...
 
 
