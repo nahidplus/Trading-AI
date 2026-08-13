@@ -99,6 +99,20 @@ class RequestCostClass(str, Enum):
     UNKNOWN = "unknown"
 
 
+class RateLimitScope(str, Enum):
+    OPERATION = "operation"
+    VENUE = "venue"
+    ACCOUNT = "account"
+    IP = "ip"
+    UNKNOWN = "unknown"
+
+
+class RetryAfterBehavior(str, Enum):
+    IGNORE = "ignore"
+    HONOR = "honor"
+    HONOR_WITH_CAP = "honor_with_cap"
+
+
 class HardIneligibilityRule(str, Enum):
     INACTIVE = "inactive"
     NOT_PERPETUAL = "not_perpetual"
@@ -778,36 +792,142 @@ class TurnoverObservation:
 # ----- Additive operation-profile and capability snapshot contracts ------------------
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class RateLimitMetadata:
+    """Canonical rate-limit metadata shared by domain and exchange contracts.
+
+    The first three positional arguments retain the STEP-1A/1B wire contract.
+    Rich exchange fields are optional extensions and are serialized only when
+    present, so legacy operation-profile payloads remain unchanged.
+    """
+
     requests: Decimal | UnknownValue
     window_seconds: int | UnknownValue
-    scope: str | UnknownValue
-    schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION
+    scope: str | RateLimitScope | UnknownValue
+    bucket_id: str | UnknownValue
+    capacity: Decimal | UnknownValue
+    maximum_concurrency: int | UnknownValue
+    retry_after_behavior: RetryAfterBehavior | UnknownValue
+    operation_identity: str | UnknownValue
+    schema_version: str
 
-    def __post_init__(self) -> None:
-        _schema(self.schema_version, "RateLimitMetadata")
-        object.__setattr__(self, "requests", _decimal_or_unknown(self.requests, "requests"))
-        window = self.window_seconds
+    def __init__(
+        self,
+        requests: Decimal | UnknownValue = UnknownValue.UNKNOWN,
+        window_seconds: int | UnknownValue = UnknownValue.UNKNOWN,
+        scope: str | RateLimitScope | UnknownValue = UnknownValue.UNKNOWN,
+        schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION,
+        *,
+        request_cost: Decimal | UnknownValue | None = None,
+        bucket_id: str | UnknownValue | None = None,
+        capacity: Decimal | UnknownValue | None = None,
+        maximum_concurrency: int | UnknownValue | None = None,
+        retry_after_behavior: RetryAfterBehavior | UnknownValue = UnknownValue.UNKNOWN,
+        operation_identity: str | UnknownValue | None = None,
+    ) -> None:
+        if request_cost is not None:
+            if requests is not UnknownValue.UNKNOWN and requests != request_cost:
+                raise ValueError("requests and request_cost must match")
+            requests = request_cost
+        if bucket_id is None:
+            bucket_id = UnknownValue.UNKNOWN
+        if capacity is None:
+            capacity = UnknownValue.UNKNOWN
+        if maximum_concurrency is None:
+            maximum_concurrency = UnknownValue.UNKNOWN
+        if operation_identity is None:
+            operation_identity = UnknownValue.UNKNOWN
+        _schema(schema_version, "RateLimitMetadata")
+        requests = _decimal_or_unknown(requests, "requests")
+        window = window_seconds
         if window is None or window is UnknownValue.UNKNOWN or window == UnknownValue.UNKNOWN.value:
             window = UnknownValue.UNKNOWN
         elif isinstance(window, bool) or not isinstance(window, int) or window <= 0:
             raise ValueError("window_seconds must be a positive integer or unknown")
+        if scope is None or scope is UnknownValue.UNKNOWN or scope == UnknownValue.UNKNOWN.value:
+            scope = UnknownValue.UNKNOWN
+        elif isinstance(scope, RateLimitScope):
+            pass
+        else:
+            scope = _unknown_text(scope, "scope")
+        if bucket_id is not UnknownValue.UNKNOWN:
+            bucket_id = _unknown_text(bucket_id, "bucket_id")
+        if capacity is not UnknownValue.UNKNOWN:
+            capacity = _decimal_or_unknown(capacity, "capacity")
+            if capacity <= Decimal("0"):
+                raise ValueError("capacity must be positive")
+        if maximum_concurrency is not UnknownValue.UNKNOWN:
+            if isinstance(maximum_concurrency, bool) or not isinstance(maximum_concurrency, int) or maximum_concurrency <= 0:
+                raise ValueError("maximum_concurrency must be positive or unknown")
+        if not isinstance(retry_after_behavior, (RetryAfterBehavior, UnknownValue)):
+            raise TypeError("retry_after_behavior must be RetryAfterBehavior or unknown")
+        if operation_identity is not UnknownValue.UNKNOWN:
+            operation_identity = _machine_id(operation_identity, "operation_identity")
+        object.__setattr__(self, "requests", requests)
         object.__setattr__(self, "window_seconds", window)
-        object.__setattr__(self, "scope", _unknown_text(self.scope, "scope"))
+        object.__setattr__(self, "scope", scope)
+        object.__setattr__(self, "bucket_id", bucket_id)
+        object.__setattr__(self, "capacity", capacity)
+        object.__setattr__(self, "maximum_concurrency", maximum_concurrency)
+        object.__setattr__(self, "retry_after_behavior", retry_after_behavior)
+        object.__setattr__(self, "operation_identity", operation_identity)
+        object.__setattr__(self, "schema_version", schema_version)
+
+    @property
+    def request_cost(self) -> Decimal | UnknownValue:
+        return self.requests
+
+    @property
+    def request_weight(self) -> Decimal | UnknownValue:
+        return self.requests
+
+    @property
+    def window_identity(self) -> str | UnknownValue:
+        return self.bucket_id
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "requests": _decimal_wire(self.requests),
             "window_seconds": self.window_seconds.value if self.window_seconds is UnknownValue.UNKNOWN else self.window_seconds,
-            "scope": self.scope.value if self.scope is UnknownValue.UNKNOWN else self.scope,
+            "scope": self.scope.value if isinstance(self.scope, (RateLimitScope, UnknownValue)) else self.scope,
             "schema_version": self.schema_version,
         }
+        if any(value is not UnknownValue.UNKNOWN for value in (self.bucket_id, self.capacity, self.maximum_concurrency, self.retry_after_behavior, self.operation_identity)):
+            payload.update({
+                "bucket_id": self.bucket_id.value if isinstance(self.bucket_id, UnknownValue) else self.bucket_id,
+                "capacity": _decimal_wire(self.capacity),
+                "maximum_concurrency": self.maximum_concurrency.value if isinstance(self.maximum_concurrency, UnknownValue) else self.maximum_concurrency,
+                "retry_after_behavior": self.retry_after_behavior.value if isinstance(self.retry_after_behavior, (RetryAfterBehavior, UnknownValue)) else self.retry_after_behavior,
+                "operation_identity": self.operation_identity.value if isinstance(self.operation_identity, UnknownValue) else self.operation_identity,
+            })
+        return payload
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> RateLimitMetadata:
-        _validate_fields(payload, frozenset({"requests", "window_seconds", "scope", "schema_version"}), "rate limit metadata")
-        return cls(_parse_decimal_wire(payload["requests"], "requests"), payload["window_seconds"], payload["scope"], payload["schema_version"])
+        required = frozenset({"requests", "window_seconds", "scope", "schema_version"})
+        optional = frozenset({"bucket_id", "capacity", "maximum_concurrency", "retry_after_behavior", "operation_identity"})
+        _validate_fields(payload, required | (set(payload) & optional), "rate limit metadata")
+        scope = payload["scope"]
+        if scope in {item.value for item in RateLimitScope}:
+            scope = RateLimitScope(scope)
+        return cls(
+            _parse_decimal_wire(payload["requests"], "requests"),
+            payload["window_seconds"],
+            scope,
+            payload["schema_version"],
+            bucket_id=payload.get("bucket_id"),
+            capacity=None if payload.get("capacity") is None else _parse_decimal_wire(payload.get("capacity", UnknownValue.UNKNOWN.value), "capacity"),
+            maximum_concurrency=payload.get("maximum_concurrency"),
+            retry_after_behavior=UnknownValue.UNKNOWN if payload.get("retry_after_behavior") in (None, UnknownValue.UNKNOWN.value) else RetryAfterBehavior(payload["retry_after_behavior"]),
+            operation_identity=payload.get("operation_identity"),
+        )
+
+    def to_json(self) -> str:
+        return _canonical_json(self.to_dict())
+
+    @classmethod
+    def from_json(cls, payload: str) -> RateLimitMetadata:
+        return cls.from_dict(_decode_object(payload, "rate limit metadata"))
 
 
 @dataclass(frozen=True, slots=True)
