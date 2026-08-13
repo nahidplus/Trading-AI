@@ -102,3 +102,38 @@ class PairProcessor:
             return "SHORT"
 
         return "NONE"
+
+    def funding(self, symbol):
+        """Fetch display-only funding data without affecting scanner signals."""
+
+        try:
+            return self.client.get_funding_rate(symbol)
+        except Exception as error:
+            return {
+                "funding_rate": None,
+                "next_funding_time": None,
+                "error": str(error),
+            }
+
+    def open_interest(self, symbol):
+        """Fetch display-only OI data without affecting scanner signals."""
+
+        try:
+            return self.client.get_open_interest(symbol)
+        except Exception as error:
+            return {
+                "open_interest": None,
+                "open_interest_time": None,
+                "error": str(error),
+            }
+
+    def open_interest_changes(self, symbol):
+        """Fetch display-only historical OI changes once per scanned pair."""
+
+        try:
+            return self.client.get_open_interest_changes(symbol)
+        except Exception as error:
+            return {
+                "changes": {"15m": None, "1h": None, "4h": None},
+                "errors": {"all": str(error)},
+            }

@@ -124,6 +124,9 @@ class RealtimeScanner:
             price = ticker["price"]
 
             change = ticker["change"]
+            funding = self.processor.funding(symbol)
+            open_interest = self.processor.open_interest(symbol)
+            open_interest_changes = self.processor.open_interest_changes(symbol)
 
             print("=" * 60)
 
@@ -196,6 +199,17 @@ class RealtimeScanner:
                         timeframe
 
                     )
+
+            print()
+
+            print(self.formatter.funding_text(funding))
+
+            print()
+
+            print(self.formatter.open_interest_text(
+                open_interest,
+                open_interest_changes,
+            ))
 
             print()
 
