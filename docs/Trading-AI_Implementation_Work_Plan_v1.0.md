@@ -120,7 +120,7 @@ Acceptance gate: deterministic fixture test must reproduce the same eligible uni
 | --- | --- |
 | Trades | Spot/perp public trade streams needed for CVD, large-print clustering and labels. |
 | Order books | Snapshot + deltas / sufficient compacted states with sequence integrity. |
-| Open interest | Native venue OI where supported; preserve semantics and timestamps. |
+| Open interest | Native venue OI where supported; Binance OI units are undocumented (ADR-002) so store as source-native unknown-unit evidence; preserve semantics and timestamps; no unit conversion; keep snapshot and historical streams separate. |
 | Funding | Native rate + native interval plus normalized comparable horizons. |
 | Actual liquidations | Native public feeds where available; provider fallback only after capability/source audit. |
 | Mark/index/spot references | Basis and dislocation ingredients. |
@@ -136,7 +136,7 @@ Collection priority rule: high-frequency information that is difficult/impossibl
 | A2 | Perp CVD | Aggressive leveraged flow, slope/acceleration/divergence. |
 | A3 | Spot CVD | Cash participation kept separate from perp. |
 | A4 | Spot–Perp Flow Divergence | Spot-supported vs leverage-led move. |
-| A5 | OI + ΔOI | Position creation/closure and acceleration by horizon. |
+| A5 | OI + ΔOI | Positioning-pressure/change proxy via unit-invariant transformations only (relative change, z-score, percentile rank, relative acceleration); no absolute OI interpretation (ADR-002). |
 | A6 | Funding | Crowding/squeeze context with normalized cross-venue semantics. |
 | A7 | Order book/spread/depth | Liquidity, imbalance and depth bands. |
 | A8 | Actual liquidations | Burst/cascade evidence separate from estimated future zones. |
@@ -150,10 +150,10 @@ Phase A gate: all P0 features expose evidence quality/coverage/status and surviv
 | **ID** | **Deliverable** |
 | --- | --- |
 | B1 | Quality-weighted Core-7 aggregation and robust composite price reference. |
-| B2 | Cross-venue divergence: price, volume, OI, funding, basis, CVD, liquidity. |
+| B2 | Cross-venue divergence: price, volume, OI, funding, basis, CVD, liquidity; OI comparison only through normalized/dimensionless derived features with source semantic compatibility (ADR-002). |
 | B3 | Funding/basis spread on declared normalized horizons. |
 | B4 | Spot/perp volume ratio on eligible venues. |
-| B5 | Hyperliquid separate namespace: mark/funding/OI; derive CEX–DEX divergence; never mix blindly into Core-7 turnover. |
+| B5 | Hyperliquid separate namespace: mark/funding/OI; derive CEX–DEX divergence; never mix blindly into Core-7 turnover; OI-derived comparisons require normalized features and absolute OI comparison is not allowed unless a future ADR proves semantics (ADR-002). |
 | B6 | Market Dependency Engine: BTC/ETH correlation, beta, relative strength, BTC dominance, ETH/BTC trend. |
 | B7 | P2/P3 controlled context: stablecoin liquidity, attention-participation divergence, platform-risk weighting. |
 

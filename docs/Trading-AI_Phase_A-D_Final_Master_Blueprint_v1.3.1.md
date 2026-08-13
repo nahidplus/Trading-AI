@@ -183,7 +183,7 @@ Phase 0 optional infrastructure নয়; এটি signal validity-এর boundar
 | **Gate** | **Minimum requirement** |
 | --- | --- |
 | Capability registry | Per venue × market type × metric × method × retention × auth/cost; checked at startup and monitored. |
-| Unit contract | Price, base/quote volume, contracts, USD/USDT notional and OI have explicit conversions/tests. Funding stores native_rate + native_interval and normalized_1h / normalized_8h / annualized forms for comparison. |
+| Unit contract | Price, base/quote volume, contracts and USD/USDT notional have explicit conversions/tests. Binance Open Interest is source-native unknown-unit evidence (ADR-002): exact source values preserved, no CanonicalUnit attached, no OI unit conversion. Funding stores native_rate + native_interval and normalized_1h / normalized_8h / annualized forms for comparison. |
 | Book integrity | Snapshot/delta replay tests, gap recovery, restart reset and sequence monitoring. |
 | Temporal integrity | Deterministic as-of join uses available_at/knowledge_time eligibility; event_time, received_at, late-event cutoff and provider release lag remain explicit; UTC throughout; no future/unknowable data in replay. |
 | Coverage | Expected coverage denominator is eligible sources/notional; absent sources reduce confidence transparently. |
@@ -212,7 +212,7 @@ Phase 0 optional infrastructure নয়; এটি signal validity-এর boundar
 | P0 | Perp CVD | Perpetual trade streams | Aggressive leveraged buy/sell delta; slopes, acceleration and price divergence. |
 | P0 | Spot CVD | Spot trade streams on eligible venues | Genuine spot participation context; must remain separate from perp flow. |
 | P0 | Spot–Perp Flow Divergence | Derived from separate CVD series | Differentiate spot-supported move from leverage-led speculation. |
-| P0 | Open Interest + ΔOI | Venue native APIs/feeds where supported | New positioning vs covering/closure; horizons 1m–4h, acceleration, cross-venue dispersion. |
+| P0 | Open Interest + ΔOI | Venue native APIs/feeds where supported | Positioning-pressure/change proxy via unit-invariant transformations only (relative change, z-score, percentile rank, relative acceleration); OI units are undocumented (ADR-002) so no absolute-level, notional or absolute cross-venue use; horizons 1m–4h; cross-venue dispersion only on normalized features; policy enforced via backend/domain/oi_policy.py. |
 | P0 | Funding + history | Venue native APIs/feeds | Crowding, squeeze fuel, percentile, acceleration and OI-weighted cross-venue context. |
 | P0 | Order book, spread, depth | Core-7 WS + REST snapshot as required | Liquidity, imbalance, walls, depth bands; wide spread + shallow depth = poor liquidity. |
 | P1 | Micro-price / fair-price estimate | Best bid/ask + queue size | Very-short-horizon timing/micro-confirmation only; not a 1h directional predictor. |
@@ -237,7 +237,7 @@ Phase 0 optional infrastructure নয়; এটি signal validity-এর boundar
 | P1 | Hyperliquid context | Hyperliquid public API/WS | DEX OI, funding, mark and CEX–DEX positioning divergence; first external derivatives source. |
 | P1 | Market Dependency Engine | BTC/ETH + alt returns | Multi-horizon correlation, beta, relative strength, BTC dominance and ETH/BTC trend. |
 | P2 | Stablecoin liquidity context | Licensed/on-chain provider | USDT/USDC exchange flows and balance trend; slow context, not direct coin trigger. |
-| P2 | Attention–Participation Divergence | Crypto-native social + market data | Hype confirmed or contradicted by volume, OI and spot flow; low/controlled weight. |
+| P2 | Attention–Participation Divergence | Crypto-native social + market data | Hype confirmed or contradicted by volume, normalized OI features and spot flow; low/controlled weight. |
 | P3 | Platform Risk Layer | Status, withdrawal/security/reserve/insurance signals | Exclude or reduce risky source weight; not a pair-direction feature. |
 
 
@@ -246,9 +246,9 @@ Phase 0 optional infrastructure নয়; এটি signal validity-এর boundar
 
 - Hyperliquid Core-7 volume ranking-এর অংশ নয় এবং তার volume blindভাবে CEX turnover-এ মিশবে না।
 
-- Accepted fields: mark price, funding, open interest and venue-specific context where documented/available.
+- Accepted fields: mark price, funding, open interest and venue-specific context where documented/available; OI remains source-native unknown-unit evidence per ADR-002.
 
-- Derived use: CEX OI vs DEX OI, CEX funding vs DEX funding, CEX–DEX positioning divergence.
+- Derived use: CEX–DEX positioning divergence from normalized/dimensionless OI-derived features only (source semantics must be compatible per pair; absolute CEX OI vs DEX OI comparison is not permitted per ADR-002); CEX funding vs DEX funding on declared normalized horizons.
 
 - GMX/dYdX পরে capability, coverage, semantics এবং cost audit পাস করলে যোগ হবে।
 
@@ -331,7 +331,7 @@ Phase 0 optional infrastructure নয়; এটি signal validity-এর boundar
 | --- | --- | --- |
 | Order-book imbalance / micro-price | Very fast | Seconds-to-minutes; latest valid book state only. |
 | Large-trade burst / 1m CVD | Fast | Minutes; horizon-specific event-time decay. |
-| OI 1h / funding regime | Moderate/slow | Longer persistence; change/acceleration may decay faster than level. |
+| OI 1h / funding regime | Moderate/slow | Longer persistence; change/acceleration may decay faster than level. Raw OI level is not a usable signal (unknown unit, ADR-002); only unit-invariant OI features decay. |
 | Options / macro regime | Slow | Hours-to-days depending update cadence and event proximity. |
 | COT / structural liquidity | Very slow | Weekly context; timestamp and release lag explicit. |
 

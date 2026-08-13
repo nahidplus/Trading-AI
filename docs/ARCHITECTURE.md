@@ -57,7 +57,7 @@ Responsibilities
 - Binance WebSocket
 - OHLCV
 - Live Price
-- Open Interest
+- Open Interest (source-native unknown-unit evidence: Binance units are undocumented, unknown unit is not equivalent to dimensionless, and no CanonicalUnit/CanonicalQuantity is attached until semantics are proven — see ADR-002)
 - Funding Rate
 - Exchange Information
 - Market Statistics
@@ -72,7 +72,7 @@ Responsibilities
 - ATR
 - Volume Analysis
 - Volume Surge
-- Open Interest Change
+- Open Interest Change (unit-invariant derived feature only; any future OI-derived feature must pass the policy evaluation in backend/domain/oi_policy.py before reaching the feature/signal layer — see ADR-002)
 - Price Change
 - Future Indicators
 
