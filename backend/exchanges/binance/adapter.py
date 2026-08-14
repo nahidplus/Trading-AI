@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
+from datetime import timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 from backend.domain.capability import AccessCostClass, AuthenticationRequirement, SupportState
 from backend.domain.coverage import SourceHealthState
+from backend.domain.observability import SourceMetricTelemetry
 from backend.domain.instrument import InstrumentIdentity, MarketType
 from backend.domain.universe import (
     AcquisitionMethod,
@@ -27,13 +30,14 @@ from backend.exchanges.failures import AdapterFailure, FailureCategory
 from backend.exchanges.binance.market_parser import (
     BINANCE_MARKET_PARSER_VERSION,
     BinanceMarketParserError,
-    parse_exchange_info,
+    BinanceMarketParseResult,
+    parse_exchange_info_result,
 )
 from backend.exchanges.policies import RequestContext
 from backend.exchanges.transport import AsyncTransport, TransportRequest, TransportResponse
 
 
-BINANCE_ADAPTER_SCHEMA_VERSION = "binance-adapter-skeleton-v1"
+BINANCE_ADAPTER_SCHEMA_VERSION = "binance-adapter-v2"
 BINANCE_TIMEOUT_POLICY_REFERENCE = "binance-public-read-v1"
 BINANCE_RETRY_POLICY_REFERENCE = "binance-public-read-v1"
 BINANCE_RATE_LIMIT_CAPACITY = Decimal("1200")
@@ -53,10 +57,23 @@ def _operation_identity(logical_operation: str) -> OperationIdentity:
 
 def _operation_profile(logical_operation: str) -> OperationProfile:
     identity = _operation_identity(logical_operation)
+    if logical_operation != "list_markets":
+        return OperationProfile(
+            operation_identity=identity,
+            support_state=SupportState.UNSUPPORTED,
+            rate_limit_constraints=(),
+            timeout_policy_reference=BINANCE_TIMEOUT_POLICY_REFERENCE,
+            retry_policy_reference=BINANCE_RETRY_POLICY_REFERENCE,
+            authentication_requirement=AuthenticationRequirement.PUBLIC,
+            access_cost=AccessCostClass.UNKNOWN,
+            parser_version=BINANCE_ADAPTER_SCHEMA_VERSION,
+            schema_version=BINANCE_ADAPTER_SCHEMA_VERSION,
+            limitations=("fetch_turnover is deferred until STEP-1D.4",),
+        )
     constraint = RateLimitConstraint(
         constraint_id=f"binance-public-{logical_operation}-minute",
         request_cost=BINANCE_RATE_LIMIT_REQUEST_COST,
-        bucket_id="binance-public-minute",
+        bucket_id="binance-public-list-markets-minute",
         capacity=BINANCE_RATE_LIMIT_CAPACITY,
         window_seconds=BINANCE_RATE_LIMIT_WINDOW_SECONDS,
         scope=RateLimitScope.VENUE,
@@ -111,7 +128,10 @@ class BinanceAdapter:
             return response_or_failure
         response = response_or_failure
         try:
-            markets = parse_exchange_info(response.body, observed_at=response.received_at)
+            parse_result = parse_exchange_info_result(
+                response.body,
+                observed_at=response.received_at,
+            )
         except BinanceMarketParserError as error:
             category = (
                 FailureCategory.INVALID_RESPONSE
@@ -126,24 +146,54 @@ class BinanceAdapter:
                 FailureCategory.SCHEMA_MISMATCH,
                 str(error) or type(error).__name__,
             )
-        if not isinstance(markets, tuple) or not all(
-            isinstance(item, CanonicalMarketMetadata) for item in markets
-        ):
+        if not isinstance(parse_result, BinanceMarketParseResult):
             return self._parser_failure(
                 request_context,
                 response,
                 FailureCategory.SCHEMA_MISMATCH,
-                "Binance market parser returned an invalid metadata tuple",
+                "Binance market parser returned invalid quality evidence",
             )
+        if parse_result.total_symbol_rows == 0 or parse_result.accepted_rows == 0:
+            return self._parser_failure(
+                request_context,
+                response,
+                FailureCategory.SCHEMA_MISMATCH,
+                "Binance exchangeInfo contained no usable canonical markets",
+            )
+        if not all(isinstance(item, CanonicalMarketMetadata) for item in parse_result.markets):
+            return self._parser_failure(
+                request_context,
+                response,
+                FailureCategory.SCHEMA_MISMATCH,
+                "Binance market parser returned invalid metadata",
+            )
+        health = (
+            SourceHealthState.DEGRADED
+            if parse_result.rejected_rows
+            else SourceHealthState.HEALTHY
+        )
+        telemetry = SourceMetricTelemetry(
+            source="binance",
+            metric="list_markets_quality",
+            as_of=response.received_at,
+            freshness_ms=0,
+            ingestion_lag_ms=0,
+            error_count=parse_result.rejected_rows,
+            sequence_gap_count=0,
+            quarantine_count=0,
+            coverage_score=parse_result.accepted_rows / parse_result.total_symbol_rows,
+            venue="binance",
+        )
         try:
             return MarketListResult(
                 venue="binance",
-                markets=markets,
+                markets=parse_result.markets,
                 health_event=SourceHealthEvent(
                     venue="binance",
                     operation="list_markets",
-                    health=SourceHealthState.HEALTHY,
+                    health=health,
                     observed_at=response.received_at,
+                    telemetry=telemetry,
                     latency_ms=response.latency_ms,
                 ),
             )
@@ -208,8 +258,8 @@ class BinanceAdapter:
 
         if self._closed:
             return
-        self._closed = True
         await self._transport.close()
+        self._closed = True
 
     @staticmethod
     def _unsupported_failure(
@@ -268,6 +318,7 @@ class BinanceAdapter:
             parser_version=BINANCE_ADAPTER_SCHEMA_VERSION,
             schema_version=BINANCE_ADAPTER_SCHEMA_VERSION,
             correlation_id=request_context.correlation_id,
+            retry_after=_retry_after(response) if category is FailureCategory.RATE_LIMITED else None,
             sanitized_message=message,
         )
 
@@ -292,6 +343,37 @@ class BinanceAdapter:
             correlation_id=request_context.correlation_id,
             sanitized_message=message,
         )
+
+
+def _retry_after(response: TransportResponse) -> timedelta | None:
+    """Parse only deterministic Retry-After delta-seconds or HTTP-date values."""
+
+    raw_value = next(
+        (
+            value
+            for key, value in response.headers
+            if str(key).casefold() == "retry-after"
+        ),
+        None,
+    )
+    if not isinstance(raw_value, str):
+        return None
+    value = raw_value.strip()
+    if not value:
+        return None
+    if value.isdecimal():
+        try:
+            return timedelta(seconds=int(value))
+        except (OverflowError, ValueError):
+            return None
+    try:
+        retry_at = parsedate_to_datetime(value)
+        if retry_at.tzinfo is None:
+            return None
+        delay = retry_at.astimezone(timezone.utc) - response.received_at
+        return max(delay, timedelta(0))
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
 
 
 __all__ = (

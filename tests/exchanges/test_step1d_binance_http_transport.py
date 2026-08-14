@@ -9,9 +9,9 @@ from backend.domain.instrument import MarketType
 from backend.domain.universe import OperationIdentity
 from backend.exchanges.failures import AdapterFailure, FailureCategory
 from backend.exchanges.binance.adapter import BinanceAdapter
-from backend.exchanges.binance.http_transport import BinanceHttpTransport
 from backend.exchanges.policies import RequestContext
 from backend.exchanges.transport import AsyncTransport, TransportRequest, TransportResponse
+from tests.exchanges._binance_http_test_support import build_binance_transport_for_test
 
 
 NOW = datetime(2026, 8, 14, 12, tzinfo=timezone.utc)
@@ -52,10 +52,12 @@ class FakeAsyncHttpClient:
         self.response = response
         self.error = error
         self.calls: list[tuple[str, str, dict, dict]] = []
+        self.timeout_seconds: list[float] = []
         self.close_count = 0
 
     async def request(self, method: str, url: str, **kwargs):
         self.calls.append((method, url, kwargs["params"], kwargs["headers"]))
+        self.timeout_seconds.append(kwargs["timeout"])
         if self.error is not None:
             raise self.error
         return self.response
@@ -67,7 +69,11 @@ class FakeAsyncHttpClient:
 def test_http_transport_is_async_transport_and_makes_one_physical_attempt():
     async def run():
         client = FakeAsyncHttpClient(FakeHttpResponse(200, {"X-Test": "value"}, b"\x00raw\xff"))
-        transport = BinanceHttpTransport(client, base_url="https://example.test/", clock=iter((NOW, NOW + timedelta(milliseconds=12))).__next__)
+        transport = build_binance_transport_for_test(
+            client,
+            base_url="https://example.test/",
+            clock=iter((NOW, NOW + timedelta(milliseconds=12))).__next__,
+        )
 
         assert isinstance(transport, AsyncTransport)
         response = await transport.request(transport_request())
@@ -79,6 +85,7 @@ def test_http_transport_is_async_transport_and_makes_one_physical_attempt():
             {"symbol": "BTCUSDT"},
             {"X-Test": "safe"},
         )
+        assert client.timeout_seconds == [10.0]
         assert response.status_code == 200
         assert response.headers == (("X-Test", "value"),)
         assert response.body == b"\x00raw\xff"
@@ -93,7 +100,7 @@ def test_http_transport_maps_no_retry_at_physical_boundary_for_timeout_and_netwo
     async def run():
         for error in (TimeoutError("slow"), OSError("offline")):
             client = FakeAsyncHttpClient(error=error)
-            transport = BinanceHttpTransport(client, clock=lambda: NOW)
+            transport = build_binance_transport_for_test(client, clock=lambda: NOW)
 
             try:
                 await transport.request(transport_request())
@@ -109,14 +116,34 @@ def test_http_transport_maps_no_retry_at_physical_boundary_for_timeout_and_netwo
 def test_http_transport_owns_injected_client_and_close_is_idempotent():
     async def run():
         client = FakeAsyncHttpClient(FakeHttpResponse(200, {}, b"ok"))
-        transport = BinanceHttpTransport(client)
+        transport = build_binance_transport_for_test(client)
 
-        assert transport.client is client
         await transport.close()
         await transport.close()
 
         assert client.close_count == 1
         assert transport.is_closed
+
+    asyncio.run(run())
+
+
+def test_http_transport_does_not_mark_close_success_when_client_close_fails():
+    async def run():
+        class CloseFailsClient(FakeAsyncHttpClient):
+            async def aclose(self) -> None:
+                self.close_count += 1
+                raise RuntimeError("close failed")
+
+        client = CloseFailsClient(FakeHttpResponse(200, {}, b"ok"))
+        transport = build_binance_transport_for_test(client)
+
+        try:
+            await transport.close()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("close failure must be exposed")
+        assert not transport.is_closed
 
     asyncio.run(run())
 

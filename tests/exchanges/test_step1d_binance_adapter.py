@@ -110,21 +110,25 @@ def test_operation_profiles_are_immutable_and_coherent():
         "list_markets",
         "fetch_turnover",
     }
+    by_operation = {profile.operation_identity.logical_operation: profile for profile in profiles}
     for profile in profiles:
         identity = profile.operation_identity
-        assert profile.support_state is SupportState.SUPPORTED
         assert identity.venue == "binance"
         assert identity.market_type is MarketType.PERPETUAL
         assert identity.acquisition_method.value == "rest"
         assert profile.authentication_requirement.value == "public_no_auth"
         assert profile.timeout_policy_reference == "binance-public-read-v1"
         assert profile.retry_policy_reference == "binance-public-read-v1"
-        assert profile.parser_version == "binance-adapter-skeleton-v1"
-        assert profile.schema_version == "binance-adapter-skeleton-v1"
-        assert len(profile.rate_limit_constraints) == 1
-        constraint = profile.rate_limit_constraints[0]
+        assert profile.parser_version == "binance-adapter-v2"
+        assert profile.schema_version == "binance-adapter-v2"
+    assert by_operation["list_markets"].support_state is SupportState.SUPPORTED
+    assert len(by_operation["list_markets"].rate_limit_constraints) == 1
+    assert by_operation["fetch_turnover"].support_state is SupportState.UNSUPPORTED
+    assert by_operation["fetch_turnover"].rate_limit_constraints == ()
+    assert by_operation["fetch_turnover"].request_cost.value == "unknown"
+    for constraint in by_operation["list_markets"].rate_limit_constraints:
         assert constraint.venue_identity == "binance"
-        assert constraint.operation_identity == identity.logical_operation
+        assert constraint.operation_identity == "list_markets"
         assert constraint.scope is RateLimitScope.VENUE
         assert constraint.request_cost == Decimal("1")
         assert constraint.capacity == Decimal("1200")
@@ -188,7 +192,7 @@ def test_parser_failure_maps_to_schema_mismatch(monkeypatch):
     def fail_parser(*args, **kwargs):
         raise BinanceMarketParserError("exchangeInfo symbols must be a list")
 
-    monkeypatch.setattr("backend.exchanges.binance.adapter.parse_exchange_info", fail_parser)
+    monkeypatch.setattr("backend.exchanges.binance.adapter.parse_exchange_info_result", fail_parser)
 
     async def run():
         result = await BinanceAdapter(FakeTransport()).list_markets(request_context())
