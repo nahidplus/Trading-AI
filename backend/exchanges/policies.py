@@ -11,10 +11,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Awaitable, Callable, Mapping, TypeVar
+from typing import Any, Awaitable, Callable, Mapping, Protocol, TypeVar, runtime_checkable
 
+from backend.domain.capability import SupportState
 from backend.domain.temporal import canonical_utc
-from backend.domain.universe import RateLimitMetadata, RateLimitScope, RetryAfterBehavior
+from backend.domain.universe import (
+    OperationIdentity,
+    OperationProfile,
+    RateLimitConstraint,
+    RateLimitScope,
+    RetryAfterBehavior,
+    UnknownValue,
+)
 from backend.exchanges.failures import AdapterFailure, FailureCategory
 
 
@@ -170,7 +178,146 @@ class RetryPolicy:
 
 
 # Rate limits are canonical domain metadata, not a second exchange-only model.
-RateLimitContract = RateLimitMetadata
+RateLimitContract = RateLimitConstraint
+
+
+class OperationProfileResolutionError(ValueError):
+    """Raised when an operation cannot be resolved to one coherent profile."""
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedOperationPolicy:
+    """Immutable pre-attempt resolution output for venue-neutral orchestration."""
+
+    operation_identity: OperationIdentity
+    operation_profile: OperationProfile
+    rate_limit_constraints: tuple[RateLimitConstraint, ...]
+    request_cost: Decimal | UnknownValue
+    maximum_concurrency: int | UnknownValue
+    timeout_policy: TimeoutPolicy
+    retry_policy: RetryPolicy
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.operation_identity, OperationIdentity):
+            raise TypeError("operation_identity must be an OperationIdentity")
+        if not isinstance(self.operation_profile, OperationProfile):
+            raise TypeError("operation_profile must be an OperationProfile")
+        if self.operation_profile.support_state is not SupportState.SUPPORTED:
+            raise ValueError("resolved operation profile must be supported")
+        if self.operation_profile.operation_identity != self.operation_identity:
+            raise ValueError("resolved operation identity must match operation profile")
+        if not isinstance(self.rate_limit_constraints, tuple) or not all(isinstance(item, RateLimitConstraint) for item in self.rate_limit_constraints):
+            raise TypeError("rate_limit_constraints must contain RateLimitConstraint values")
+        if self.rate_limit_constraints != self.operation_profile.rate_limit_constraints:
+            raise ValueError("resolved rate-limit constraints must match operation profile")
+        if not isinstance(self.request_cost, (Decimal, UnknownValue)):
+            raise TypeError("request_cost must be Decimal or unknown")
+        if self.request_cost != self.operation_profile.request_cost:
+            raise ValueError("resolved request cost must match operation profile")
+        if isinstance(self.maximum_concurrency, bool) or not isinstance(self.maximum_concurrency, (int, UnknownValue)):
+            raise TypeError("maximum_concurrency must be an integer or unknown")
+        if self.maximum_concurrency != self.operation_profile.maximum_concurrency:
+            raise ValueError("resolved concurrency must match operation profile")
+        if not isinstance(self.timeout_policy, TimeoutPolicy):
+            raise TypeError("timeout_policy must be a TimeoutPolicy")
+        if self.timeout_policy.policy_reference != self.operation_profile.timeout_policy_reference:
+            raise ValueError("resolved timeout policy must match operation profile reference")
+        if not isinstance(self.retry_policy, RetryPolicy):
+            raise TypeError("retry_policy must be a RetryPolicy")
+        if self.retry_policy.policy_reference != self.operation_profile.retry_policy_reference:
+            raise ValueError("resolved retry policy must match operation profile reference")
+
+    @property
+    def timeout_policy_reference(self) -> str:
+        return self.timeout_policy.policy_reference
+
+    @property
+    def retry_policy_reference(self) -> str:
+        return self.retry_policy.policy_reference
+
+
+@runtime_checkable
+class RateLimitGovernor(Protocol):
+    """Process-local pre-attempt boundary for resolved rate constraints."""
+
+    async def acquire(
+        self,
+        policy: ResolvedOperationPolicy,
+        context: RequestContext,
+    ) -> None:
+        ...
+
+
+class OperationProfileResolver:
+    """Resolve one static operation into its profile and all rate constraints.
+
+    This resolves policy references only. It does not acquire tokens, sleep,
+    coordinate processes, or retry physical attempts.
+    """
+
+    def __init__(
+        self,
+        *,
+        timeout_policies: Mapping[str, TimeoutPolicy],
+        retry_policies: Mapping[str, RetryPolicy],
+    ) -> None:
+        if not isinstance(timeout_policies, Mapping) or not all(
+            isinstance(key, str) and isinstance(value, TimeoutPolicy)
+            for key, value in timeout_policies.items()
+        ):
+            raise TypeError("timeout_policies must map references to TimeoutPolicy values")
+        if not isinstance(retry_policies, Mapping) or not all(
+            isinstance(key, str) and isinstance(value, RetryPolicy)
+            for key, value in retry_policies.items()
+        ):
+            raise TypeError("retry_policies must map references to RetryPolicy values")
+        self._timeout_policies = dict(timeout_policies)
+        self._retry_policies = dict(retry_policies)
+
+    def resolve(
+        self,
+        operation: OperationIdentity | str,
+        profiles: tuple[OperationProfile, ...] | list[OperationProfile],
+        *,
+        venue: str | None = None,
+    ) -> ResolvedOperationPolicy:
+        if not isinstance(profiles, (tuple, list)) or not all(isinstance(item, OperationProfile) for item in profiles):
+            raise TypeError("profiles must contain OperationProfile values")
+        if isinstance(operation, OperationIdentity):
+            matches = [item for item in profiles if item.operation_identity == operation]
+        elif isinstance(operation, str) and operation.strip():
+            logical_operation = operation.strip().casefold()
+            normalized_venue = venue.strip().casefold() if isinstance(venue, str) and venue.strip() else None
+            matches = [
+                item for item in profiles
+                if item.operation_identity.logical_operation == logical_operation
+                and (normalized_venue is None or item.operation_identity.venue is UnknownValue.UNKNOWN or str(item.operation_identity.venue).casefold() == normalized_venue)
+            ]
+        else:
+            raise TypeError("operation must be an OperationIdentity or non-empty operation name")
+        if not matches:
+            raise OperationProfileResolutionError("no operation profile matches the requested operation")
+        if len(matches) != 1:
+            raise OperationProfileResolutionError("operation profiles are ambiguous")
+        profile = matches[0]
+        if profile.support_state is not SupportState.SUPPORTED:
+            raise OperationProfileResolutionError("requested operation is not supported")
+        identity = profile.operation_identity
+        timeout_reference = profile.timeout_policy_reference
+        retry_reference = profile.retry_policy_reference
+        if not isinstance(timeout_reference, str) or timeout_reference not in self._timeout_policies:
+            raise OperationProfileResolutionError("timeout policy reference cannot be resolved")
+        if not isinstance(retry_reference, str) or retry_reference not in self._retry_policies:
+            raise OperationProfileResolutionError("retry policy reference cannot be resolved")
+        return ResolvedOperationPolicy(
+            operation_identity=identity,
+            operation_profile=profile,
+            rate_limit_constraints=profile.rate_limit_constraints,
+            request_cost=profile.request_cost,
+            maximum_concurrency=profile.maximum_concurrency,
+            timeout_policy=self._timeout_policies[timeout_reference],
+            retry_policy=self._retry_policies[retry_reference],
+        )
 
 
 class RetryExecutor:

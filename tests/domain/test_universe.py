@@ -26,8 +26,8 @@ from backend.domain import (
     NativeTurnoverSemantic,
     OperationIdentity,
     OperationProfile,
-    RateLimitMetadata,
-    RequestCostClass,
+    RateLimitConstraint,
+    RateLimitScope,
     SelectionMembershipState,
     SelectionReason,
     SourceHealthState,
@@ -98,8 +98,8 @@ def observation(item, value, *, source=None, semantic=NativeTurnoverSemantic.QUO
         available_at=T0,
         received_at=T0,
         quality_status=EvidenceStatus.FRESH,
-        raw_lineage_reference=UnknownValue.UNKNOWN,
-        normalized_lineage_reference=UnknownValue.UNKNOWN,
+        raw_lineage_reference="raw:turnover-test",
+        normalized_lineage_reference="normalized:turnover-test",
         parser_version="turnover-parser-v1",
         normalization_version="turnover-normalizer-v1",
         normalized_quote_asset="USDT",
@@ -212,8 +212,7 @@ def test_operation_profile_round_trip_preserves_unknown_policy_references():
     profile = OperationProfile(
         operation_identity="turnover",
         support_state=SupportState.UNKNOWN,
-        request_cost=RequestCostClass.UNKNOWN,
-        rate_limit=RateLimitMetadata(UnknownValue.UNKNOWN, UnknownValue.UNKNOWN, UnknownValue.UNKNOWN),
+        rate_limit_constraints=(),
         timeout_policy_reference=UnknownValue.UNKNOWN,
         retry_policy_reference=UnknownValue.UNKNOWN,
         authentication_requirement=AuthenticationRequirement.UNKNOWN,
@@ -358,7 +357,11 @@ def test_coverage_floor_excludes_candidate():
 def test_future_metadata_and_turnover_are_not_eligible_at_as_of():
     item = metadata("a")
     future_item = replace(item, available_at=T0 + timedelta(seconds=1))
-    future_observation = replace(observation(item, 10), available_at=T0 + timedelta(seconds=1))
+    future_observation = replace(
+        observation(item, 10),
+        available_at=T0 + timedelta(seconds=1),
+        received_at=T0 + timedelta(seconds=1),
+    )
 
     result = select([future_item], [future_observation], as_of=T0)
 
@@ -484,13 +487,22 @@ def test_entry_qualification_resets_when_candidate_loses_rank():
 def test_operation_profile_contains_static_operation_identity_and_capability_reference():
     identity = OperationIdentity("venue-a", MarketType.PERPETUAL, "turnover", AcquisitionMethod.REST, "op-v1")
     capability = CapabilityIdentity("venue-a", MarketType.PERPETUAL, "turnover")
+    constraint = RateLimitConstraint(
+        constraint_id="venue-a-public-minute",
+        request_cost=Decimal("2"),
+        bucket_id="venue-a-public",
+        capacity=Decimal("1200"),
+        window_seconds=60,
+        scope=RateLimitScope.VENUE,
+        operation_identity="turnover",
+        venue_identity="venue-a",
+        maximum_concurrency=4,
+    )
     profile = OperationProfile(
         operation_identity=identity,
         capability_identity=capability,
         support_state=SupportState.SUPPORTED,
-        request_cost=Decimal("2"),
-        rate_limit=RateLimitMetadata(Decimal("1200"), 60, "venue-a-public"),
-        maximum_concurrency=4,
+        rate_limit_constraints=(constraint,),
         timeout_policy_reference="timeout-v1",
         retry_policy_reference="retry-v1",
         authentication_requirement=AuthenticationRequirement.PUBLIC,

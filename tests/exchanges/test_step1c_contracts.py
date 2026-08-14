@@ -19,7 +19,6 @@ from backend.domain import (
     MarketType,
     NativeTurnoverSemantic,
     OperationProfile,
-    RateLimitMetadata,
     SourceHealthState,
     SupportState,
     TurnoverNormalizationMethod,
@@ -242,12 +241,15 @@ async def _record_sleep(values: list[float], value: float) -> None:
 
 def test_rate_limit_contract_retains_numeric_cost_and_scope():
     contract = RateLimitContract(
+        constraint_id="fake-public-read-minute",
         request_cost=Decimal("7"),
         bucket_id="public-read",
         window_seconds=60,
         capacity=Decimal("1200"),
         maximum_concurrency=4,
         scope=RateLimitScope.VENUE,
+        operation_identity="list_markets",
+        venue_identity="fake",
         retry_after_behavior=RetryAfterBehavior.HONOR,
     )
     assert contract.request_cost == Decimal("7")
@@ -361,8 +363,8 @@ def canonical_observation(venue: str = "fake") -> TurnoverObservation:
         available_at=NOW,
         received_at=NOW,
         quality_status=EvidenceStatus.FRESH,
-        raw_lineage_reference=UnknownValue.UNKNOWN,
-        normalized_lineage_reference=UnknownValue.UNKNOWN,
+        raw_lineage_reference="raw:turnover-test",
+        normalized_lineage_reference="normalized:turnover-test",
         parser_version="turnover-parser-v1",
         normalization_version="turnover-normalizer-v1",
         normalized_quote_asset="USDT",
@@ -371,6 +373,7 @@ def canonical_observation(venue: str = "fake") -> TurnoverObservation:
 
 def test_rate_limit_contract_composes_with_canonical_operation_profile_without_loss():
     contract = RateLimitContract(
+        constraint_id="fake-public-read-minute",
         request_cost=Decimal("7.25"),
         bucket_id="public-read",
         window_seconds=60,
@@ -379,28 +382,28 @@ def test_rate_limit_contract_composes_with_canonical_operation_profile_without_l
         scope=RateLimitScope.VENUE,
         retry_after_behavior=RetryAfterBehavior.HONOR,
         operation_identity="list_markets",
+        venue_identity="fake",
     )
     profile = OperationProfile(
         operation_identity=operation_identity(),
         support_state=SupportState.SUPPORTED,
-        request_cost=Decimal("7.25"),
-        rate_limit=contract,
+        rate_limit_constraints=(contract,),
         timeout_policy_reference="timeout-v1",
         retry_policy_reference="retry-v1",
         authentication_requirement=AuthenticationRequirement.PUBLIC,
         parser_version="parser-v1",
         schema_version="schema-v1",
-        maximum_concurrency=4,
     )
 
     restored = OperationProfile.from_json(profile.to_json())
-    assert restored.rate_limit.request_cost == Decimal("7.25")
-    assert restored.rate_limit.bucket_id == "public-read"
-    assert restored.rate_limit.capacity == Decimal("1200")
-    assert restored.rate_limit.maximum_concurrency == 4
-    assert restored.rate_limit.scope is RateLimitScope.VENUE
-    assert restored.rate_limit.retry_after_behavior is RetryAfterBehavior.HONOR
-    assert restored.rate_limit.operation_identity == "list_markets"
+    restored_contract = restored.rate_limit_constraints[0]
+    assert restored_contract.request_cost == Decimal("7.25")
+    assert restored_contract.bucket_id == "public-read"
+    assert restored_contract.capacity == Decimal("1200")
+    assert restored_contract.maximum_concurrency == 4
+    assert restored_contract.scope is RateLimitScope.VENUE
+    assert restored_contract.retry_after_behavior is RetryAfterBehavior.HONOR
+    assert restored_contract.operation_identity == "list_markets"
 
 
 def test_response_safe_projection_preserves_raw_body_but_redacts_sensitive_headers():

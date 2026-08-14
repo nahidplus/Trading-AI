@@ -28,7 +28,7 @@ from backend.domain.evidence import EvidenceStatus
 from backend.domain.instrument import InstrumentIdentity, MarketType, normalize_asset_code
 from backend.domain.lineage import LineageRecord, LineageReference, RecordKind, TransformationProvenance
 from backend.domain.temporal import canonical_utc, parse_timestamp, serialize_timestamp
-from backend.domain.units import CanonicalQuantity, CanonicalUnit, UnitKind
+from backend.domain.units import CanonicalQuantity, CanonicalUnit, ContractSpecification, UnitKind
 from backend.domain.coverage import SourceHealthState
 
 
@@ -154,6 +154,8 @@ class SelectionReason(str, Enum):
     MISSING_HEALTH = "missing_health"
     INSUFFICIENT_COVERAGE = "insufficient_coverage"
     NO_VALID_TURNOVER = "no_valid_turnover"
+    MISSING_LINEAGE = "missing_lineage"
+    INVALID_NORMALIZATION_EVIDENCE = "invalid_normalization_evidence"
     FUTURE_EVIDENCE = "future_evidence"
     ENTRY_DWELL_PENDING = "entry_dwell_pending"
     EXIT_DWELL_PENDING = "exit_dwell_pending"
@@ -642,6 +644,12 @@ APPROVED_TURNOVER_WINDOW = TurnoverWindow(
     86_400,
 )
 
+# Decimal reconciliation accepts only representation-scale variance. The
+# larger of this absolute floor and relative fraction is used, so materially
+# different normalized values can never enter canonical aggregation.
+TURNOVER_RECONCILIATION_ABSOLUTE_TOLERANCE = Decimal("1E-12")
+TURNOVER_RECONCILIATION_RELATIVE_TOLERANCE = Decimal("1E-12")
+
 
 @dataclass(frozen=True, slots=True)
 class TurnoverObservation:
@@ -665,6 +673,9 @@ class TurnoverObservation:
     parser_version: str
     normalization_version: str
     normalized_quote_asset: str | UnknownValue = UnknownValue.UNKNOWN
+    price_event_time: datetime | UnknownValue = UnknownValue.UNKNOWN
+    price_evidence_reference: LineageReference | str | UnknownValue = UnknownValue.UNKNOWN
+    contract_specification: ContractSpecification | UnknownValue = UnknownValue.UNKNOWN
     schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION
 
     def __post_init__(self) -> None:
@@ -699,14 +710,36 @@ class TurnoverObservation:
         elif not isinstance(price, CanonicalQuantity):
             raise TypeError("price_reference must be a CanonicalQuantity or unknown")
         object.__setattr__(self, "price_reference", price)
-        object.__setattr__(self, "contract_metadata_reference", _unknown_reference(self.contract_metadata_reference, "contract_metadata_reference"))
+        contract_metadata = self.contract_metadata_reference
+        if isinstance(contract_metadata, ContractSpecification):
+            object.__setattr__(self, "contract_specification", contract_metadata)
+            contract_metadata = UnknownValue.UNKNOWN
+        else:
+            contract_metadata = _unknown_reference(contract_metadata, "contract_metadata_reference")
+        object.__setattr__(self, "contract_metadata_reference", contract_metadata)
+        specification = self.contract_specification
+        if specification is None or specification is UnknownValue.UNKNOWN or specification == UnknownValue.UNKNOWN.value:
+            specification = UnknownValue.UNKNOWN
+        elif not isinstance(specification, ContractSpecification):
+            raise TypeError("contract_specification must be a ContractSpecification or unknown")
+        elif specification.instrument != self.instrument:
+            raise ValueError("contract_specification instrument must match observation instrument")
+        object.__setattr__(self, "contract_specification", specification)
         if not isinstance(self.window_semantics, TurnoverWindow):
             raise TypeError("window_semantics must be a TurnoverWindow")
         object.__setattr__(self, "event_time", _timestamp(self.event_time, "event_time"))
         object.__setattr__(self, "available_at", _timestamp(self.available_at, "available_at"))
         object.__setattr__(self, "received_at", _timestamp(self.received_at, "received_at"))
+        object.__setattr__(self, "price_event_time", _unknown_datetime(self.price_event_time, "price_event_time"))
+        object.__setattr__(self, "price_evidence_reference", _unknown_reference(self.price_evidence_reference, "price_evidence_reference"))
         if not isinstance(self.quality_status, EvidenceStatus):
             raise TypeError("quality_status must be an EvidenceStatus")
+        if not self.event_time <= self.available_at <= self.received_at and self.quality_status is not EvidenceStatus.QUARANTINED:
+            raise ValueError("timestamps must satisfy event_time <= available_at <= received_at unless evidence is quarantined")
+        if self.native_value < Decimal("0"):
+            raise ValueError("native_value must be non-negative")
+        if self.normalized_quote_notional is not UnknownValue.UNKNOWN and self.normalized_quote_notional < Decimal("0"):
+            raise ValueError("normalized_quote_notional must be non-negative")
         object.__setattr__(self, "raw_lineage_reference", _unknown_reference(self.raw_lineage_reference, "raw_lineage_reference"))
         object.__setattr__(self, "normalized_lineage_reference", _unknown_reference(self.normalized_lineage_reference, "normalized_lineage_reference"))
         object.__setattr__(self, "parser_version", _machine_id(self.parser_version, "parser_version"))
@@ -716,6 +749,29 @@ class TurnoverObservation:
     @property
     def canonical_id(self) -> str:
         return ":".join(("turnover", self.logical_market_key.canonical_id, self.source_reference))
+
+    @property
+    def has_temporal_integrity(self) -> bool:
+        return self.event_time <= self.available_at <= self.received_at
+
+    @property
+    def has_complete_lineage(self) -> bool:
+        """Whether raw and normalized evidence were explicitly supplied."""
+
+        return (
+            self.raw_lineage_reference is not UnknownValue.UNKNOWN
+            and self.normalized_lineage_reference is not UnknownValue.UNKNOWN
+        )
+
+    def is_usable_for_selection(self) -> bool:
+        """Conservative production-quality gate used by canonical selection."""
+
+        return (
+            self.quality_status in {EvidenceStatus.FRESH, EvidenceStatus.LATE}
+            and self.has_temporal_integrity
+            and self.has_complete_lineage
+            and _observation_semantics_are_supported(self)
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -729,10 +785,13 @@ class TurnoverObservation:
             "normalization_method": self.normalization_method.value,
             "price_reference": self.price_reference.value if self.price_reference is UnknownValue.UNKNOWN else self.price_reference.to_dict(),
             "contract_metadata_reference": _reference_to_dict(self.contract_metadata_reference),
+            "contract_specification": (self.contract_specification.value if self.contract_specification is UnknownValue.UNKNOWN else self.contract_specification.to_dict()),
             "window_semantics": self.window_semantics.to_dict(),
             "event_time": serialize_timestamp(self.event_time, "event_time"),
             "available_at": serialize_timestamp(self.available_at, "available_at"),
             "received_at": serialize_timestamp(self.received_at, "received_at"),
+            "price_event_time": self.price_event_time.value if self.price_event_time is UnknownValue.UNKNOWN else serialize_timestamp(self.price_event_time, "price_event_time"),
+            "price_evidence_reference": _reference_to_dict(self.price_evidence_reference),
             "quality_status": self.quality_status.value,
             "raw_lineage_reference": _reference_to_dict(self.raw_lineage_reference),
             "normalized_lineage_reference": _reference_to_dict(self.normalized_lineage_reference),
@@ -747,13 +806,11 @@ class TurnoverObservation:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> TurnoverObservation:
-        _validate_fields(
-            payload,
-            frozenset({
-                "instrument", "logical_market_key", "source_reference", "native_value", "native_semantic_type", "native_unit", "normalized_quote_notional", "normalization_method", "price_reference", "contract_metadata_reference", "window_semantics", "event_time", "available_at", "received_at", "quality_status", "raw_lineage_reference", "normalized_lineage_reference", "parser_version", "normalization_version", "normalized_quote_asset", "schema_version",
-            }),
-            "turnover observation",
-        )
+        required_fields = frozenset({
+            "instrument", "logical_market_key", "source_reference", "native_value", "native_semantic_type", "native_unit", "normalized_quote_notional", "normalization_method", "price_reference", "contract_metadata_reference", "window_semantics", "event_time", "available_at", "received_at", "quality_status", "raw_lineage_reference", "normalized_lineage_reference", "parser_version", "normalization_version", "normalized_quote_asset", "schema_version",
+        })
+        optional_fields = frozenset({"contract_specification", "price_event_time", "price_evidence_reference"})
+        _validate_fields(payload, required_fields | (set(payload) & optional_fields), "turnover observation")
         native_unit = payload["native_unit"]
         if native_unit != UnknownValue.UNKNOWN.value:
             native_unit = CanonicalUnit.from_dict(native_unit)
@@ -771,10 +828,13 @@ class TurnoverObservation:
             normalization_method=payload["normalization_method"],
             price_reference=price_reference,
             contract_metadata_reference=_reference_from_dict(payload["contract_metadata_reference"], "contract_metadata_reference"),
+            contract_specification=(UnknownValue.UNKNOWN if payload.get("contract_specification", UnknownValue.UNKNOWN.value) == UnknownValue.UNKNOWN.value else ContractSpecification.from_dict(payload["contract_specification"])),
             window_semantics=TurnoverWindow.from_dict(payload["window_semantics"]),
             event_time=parse_timestamp(payload["event_time"], "event_time"),
             available_at=parse_timestamp(payload["available_at"], "available_at"),
             received_at=parse_timestamp(payload["received_at"], "received_at"),
+            price_event_time=(UnknownValue.UNKNOWN if payload.get("price_event_time", UnknownValue.UNKNOWN.value) == UnknownValue.UNKNOWN.value else parse_timestamp(payload["price_event_time"], "price_event_time")),
+            price_evidence_reference=_reference_from_dict(payload.get("price_evidence_reference", UnknownValue.UNKNOWN.value), "price_evidence_reference"),
             quality_status=_enum(payload["quality_status"], EvidenceStatus, "quality_status"),
             raw_lineage_reference=_reference_from_dict(payload["raw_lineage_reference"], "raw_lineage_reference"),
             normalized_lineage_reference=_reference_from_dict(payload["normalized_lineage_reference"], "normalized_lineage_reference"),
@@ -792,142 +852,116 @@ class TurnoverObservation:
 # ----- Additive operation-profile and capability snapshot contracts ------------------
 
 
-@dataclass(frozen=True, slots=True, init=False)
-class RateLimitMetadata:
-    """Canonical rate-limit metadata shared by domain and exchange contracts.
+@dataclass(frozen=True, slots=True)
+class RateLimitConstraint:
+    """One authoritative rate-limit bucket charged by one physical attempt."""
 
-    The first three positional arguments retain the STEP-1A/1B wire contract.
-    Rich exchange fields are optional extensions and are serialized only when
-    present, so legacy operation-profile payloads remain unchanged.
-    """
+    constraint_id: str
+    request_cost: Decimal
+    bucket_id: str
+    capacity: Decimal
+    window_seconds: int
+    scope: RateLimitScope
+    operation_identity: str
+    venue_identity: str
+    maximum_concurrency: int | UnknownValue = UnknownValue.UNKNOWN
+    retry_after_behavior: RetryAfterBehavior | UnknownValue = UnknownValue.UNKNOWN
+    schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION
 
-    requests: Decimal | UnknownValue
-    window_seconds: int | UnknownValue
-    scope: str | RateLimitScope | UnknownValue
-    bucket_id: str | UnknownValue
-    capacity: Decimal | UnknownValue
-    maximum_concurrency: int | UnknownValue
-    retry_after_behavior: RetryAfterBehavior | UnknownValue
-    operation_identity: str | UnknownValue
-    schema_version: str
-
-    def __init__(
-        self,
-        requests: Decimal | UnknownValue = UnknownValue.UNKNOWN,
-        window_seconds: int | UnknownValue = UnknownValue.UNKNOWN,
-        scope: str | RateLimitScope | UnknownValue = UnknownValue.UNKNOWN,
-        schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION,
-        *,
-        request_cost: Decimal | UnknownValue | None = None,
-        bucket_id: str | UnknownValue | None = None,
-        capacity: Decimal | UnknownValue | None = None,
-        maximum_concurrency: int | UnknownValue | None = None,
-        retry_after_behavior: RetryAfterBehavior | UnknownValue = UnknownValue.UNKNOWN,
-        operation_identity: str | UnknownValue | None = None,
-    ) -> None:
-        if request_cost is not None:
-            if requests is not UnknownValue.UNKNOWN and requests != request_cost:
-                raise ValueError("requests and request_cost must match")
-            requests = request_cost
-        if bucket_id is None:
-            bucket_id = UnknownValue.UNKNOWN
-        if capacity is None:
-            capacity = UnknownValue.UNKNOWN
-        if maximum_concurrency is None:
-            maximum_concurrency = UnknownValue.UNKNOWN
-        if operation_identity is None:
-            operation_identity = UnknownValue.UNKNOWN
-        _schema(schema_version, "RateLimitMetadata")
-        requests = _decimal_or_unknown(requests, "requests")
-        window = window_seconds
-        if window is None or window is UnknownValue.UNKNOWN or window == UnknownValue.UNKNOWN.value:
-            window = UnknownValue.UNKNOWN
-        elif isinstance(window, bool) or not isinstance(window, int) or window <= 0:
-            raise ValueError("window_seconds must be a positive integer or unknown")
-        if scope is None or scope is UnknownValue.UNKNOWN or scope == UnknownValue.UNKNOWN.value:
-            scope = UnknownValue.UNKNOWN
-        elif isinstance(scope, RateLimitScope):
-            pass
-        else:
-            scope = _unknown_text(scope, "scope")
-        if bucket_id is not UnknownValue.UNKNOWN:
-            bucket_id = _unknown_text(bucket_id, "bucket_id")
-        if capacity is not UnknownValue.UNKNOWN:
-            capacity = _decimal_or_unknown(capacity, "capacity")
-            if capacity <= Decimal("0"):
-                raise ValueError("capacity must be positive")
-        if maximum_concurrency is not UnknownValue.UNKNOWN:
-            if isinstance(maximum_concurrency, bool) or not isinstance(maximum_concurrency, int) or maximum_concurrency <= 0:
-                raise ValueError("maximum_concurrency must be positive or unknown")
-        if not isinstance(retry_after_behavior, (RetryAfterBehavior, UnknownValue)):
-            raise TypeError("retry_after_behavior must be RetryAfterBehavior or unknown")
-        if operation_identity is not UnknownValue.UNKNOWN:
-            operation_identity = _machine_id(operation_identity, "operation_identity")
-        object.__setattr__(self, "requests", requests)
-        object.__setattr__(self, "window_seconds", window)
-        object.__setattr__(self, "scope", scope)
-        object.__setattr__(self, "bucket_id", bucket_id)
+    def __post_init__(self) -> None:
+        _schema(self.schema_version, "RateLimitConstraint")
+        object.__setattr__(self, "constraint_id", _machine_id(self.constraint_id, "constraint_id"))
+        object.__setattr__(self, "bucket_id", _machine_id(self.bucket_id, "bucket_id"))
+        object.__setattr__(self, "operation_identity", _machine_id(self.operation_identity, "operation_identity"))
+        object.__setattr__(self, "venue_identity", _machine_id(self.venue_identity, "venue_identity"))
+        request_cost = _decimal(self.request_cost, "request_cost")
+        if request_cost < Decimal("0"):
+            raise ValueError("request_cost must be non-negative")
+        object.__setattr__(self, "request_cost", request_cost)
+        capacity = _decimal(self.capacity, "capacity")
+        if capacity <= Decimal("0"):
+            raise ValueError("capacity must be positive")
         object.__setattr__(self, "capacity", capacity)
-        object.__setattr__(self, "maximum_concurrency", maximum_concurrency)
-        object.__setattr__(self, "retry_after_behavior", retry_after_behavior)
-        object.__setattr__(self, "operation_identity", operation_identity)
-        object.__setattr__(self, "schema_version", schema_version)
+        if isinstance(self.window_seconds, bool) or not isinstance(self.window_seconds, int) or self.window_seconds <= 0:
+            raise ValueError("window_seconds must be a positive integer")
+        if not isinstance(self.scope, RateLimitScope) or self.scope is RateLimitScope.UNKNOWN:
+            raise TypeError("scope must be a concrete RateLimitScope")
+        concurrency = self.maximum_concurrency
+        if concurrency is None or concurrency is UnknownValue.UNKNOWN or concurrency == UnknownValue.UNKNOWN.value:
+            concurrency = UnknownValue.UNKNOWN
+        elif isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency <= 0:
+            raise ValueError("maximum_concurrency must be positive or unknown")
+        object.__setattr__(self, "maximum_concurrency", concurrency)
+        if not isinstance(self.retry_after_behavior, (RetryAfterBehavior, UnknownValue)):
+            raise TypeError("retry_after_behavior must be RetryAfterBehavior or unknown")
 
     @property
-    def request_cost(self) -> Decimal | UnknownValue:
-        return self.requests
+    def identity(self) -> str:
+        return self.constraint_id
 
     @property
-    def request_weight(self) -> Decimal | UnknownValue:
-        return self.requests
+    def request_weight(self) -> Decimal:
+        return self.request_cost
 
     @property
-    def window_identity(self) -> str | UnknownValue:
+    def window_identity(self) -> str:
         return self.bucket_id
 
     def to_dict(self) -> dict[str, Any]:
-        payload: dict[str, Any] = {
-            "requests": _decimal_wire(self.requests),
-            "window_seconds": self.window_seconds.value if self.window_seconds is UnknownValue.UNKNOWN else self.window_seconds,
-            "scope": self.scope.value if isinstance(self.scope, (RateLimitScope, UnknownValue)) else self.scope,
+        return {
+            "constraint_id": self.constraint_id,
+            "request_cost": _decimal_wire(self.request_cost),
+            "bucket_id": self.bucket_id,
+            "capacity": _decimal_wire(self.capacity),
+            "window_seconds": self.window_seconds,
+            "scope": self.scope.value,
+            "operation_identity": self.operation_identity,
+            "venue_identity": self.venue_identity,
+            "maximum_concurrency": self.maximum_concurrency.value if self.maximum_concurrency is UnknownValue.UNKNOWN else self.maximum_concurrency,
+            "retry_after_behavior": self.retry_after_behavior.value if isinstance(self.retry_after_behavior, (RetryAfterBehavior, UnknownValue)) else self.retry_after_behavior,
             "schema_version": self.schema_version,
         }
-        if any(value is not UnknownValue.UNKNOWN for value in (self.bucket_id, self.capacity, self.maximum_concurrency, self.retry_after_behavior, self.operation_identity)):
-            payload.update({
-                "bucket_id": self.bucket_id.value if isinstance(self.bucket_id, UnknownValue) else self.bucket_id,
-                "capacity": _decimal_wire(self.capacity),
-                "maximum_concurrency": self.maximum_concurrency.value if isinstance(self.maximum_concurrency, UnknownValue) else self.maximum_concurrency,
-                "retry_after_behavior": self.retry_after_behavior.value if isinstance(self.retry_after_behavior, (RetryAfterBehavior, UnknownValue)) else self.retry_after_behavior,
-                "operation_identity": self.operation_identity.value if isinstance(self.operation_identity, UnknownValue) else self.operation_identity,
-            })
-        return payload
 
     @classmethod
-    def from_dict(cls, payload: Mapping[str, Any]) -> RateLimitMetadata:
-        required = frozenset({"requests", "window_seconds", "scope", "schema_version"})
-        optional = frozenset({"bucket_id", "capacity", "maximum_concurrency", "retry_after_behavior", "operation_identity"})
-        _validate_fields(payload, required | (set(payload) & optional), "rate limit metadata")
-        scope = payload["scope"]
-        if scope in {item.value for item in RateLimitScope}:
-            scope = RateLimitScope(scope)
+    def from_dict(cls, payload: Mapping[str, Any]) -> RateLimitConstraint:
+        _validate_fields(
+            payload,
+            frozenset({
+                "constraint_id", "request_cost", "bucket_id", "capacity",
+                "window_seconds", "scope", "operation_identity",
+                "venue_identity", "maximum_concurrency",
+                "retry_after_behavior", "schema_version",
+            }),
+            "rate limit constraint",
+        )
         return cls(
-            _parse_decimal_wire(payload["requests"], "requests"),
-            payload["window_seconds"],
-            scope,
-            payload["schema_version"],
-            bucket_id=payload.get("bucket_id"),
-            capacity=None if payload.get("capacity") is None else _parse_decimal_wire(payload.get("capacity", UnknownValue.UNKNOWN.value), "capacity"),
-            maximum_concurrency=payload.get("maximum_concurrency"),
-            retry_after_behavior=UnknownValue.UNKNOWN if payload.get("retry_after_behavior") in (None, UnknownValue.UNKNOWN.value) else RetryAfterBehavior(payload["retry_after_behavior"]),
-            operation_identity=payload.get("operation_identity"),
+            constraint_id=payload["constraint_id"],
+            request_cost=_parse_decimal_wire(payload["request_cost"], "request_cost"),
+            bucket_id=payload["bucket_id"],
+            capacity=_parse_decimal_wire(payload["capacity"], "capacity"),
+            window_seconds=payload["window_seconds"],
+            scope=RateLimitScope(payload["scope"]),
+            operation_identity=payload["operation_identity"],
+            venue_identity=payload["venue_identity"],
+            maximum_concurrency=payload["maximum_concurrency"],
+            retry_after_behavior=(
+                UnknownValue.UNKNOWN
+                if payload["retry_after_behavior"] == UnknownValue.UNKNOWN.value
+                else RetryAfterBehavior(payload["retry_after_behavior"])
+            ),
+            schema_version=payload["schema_version"],
         )
 
     def to_json(self) -> str:
         return _canonical_json(self.to_dict())
 
     @classmethod
-    def from_json(cls, payload: str) -> RateLimitMetadata:
-        return cls.from_dict(_decode_object(payload, "rate limit metadata"))
+    def from_json(cls, payload: str) -> RateLimitConstraint:
+        return cls.from_dict(_decode_object(payload, "rate limit constraint"))
+
+
+# Compatibility import name only; there is one concrete constraint model.
+RateLimitMetadata = RateLimitConstraint
 
 
 @dataclass(frozen=True, slots=True)
@@ -990,8 +1024,7 @@ class OperationIdentity:
 class OperationProfile:
     operation_identity: OperationIdentity | str
     support_state: SupportState
-    request_cost: Decimal | RequestCostClass
-    rate_limit: RateLimitMetadata
+    rate_limit_constraints: tuple[RateLimitConstraint, ...]
     timeout_policy_reference: str | UnknownValue
     retry_policy_reference: str | UnknownValue
     authentication_requirement: AuthenticationRequirement
@@ -1001,7 +1034,6 @@ class OperationProfile:
     profile_schema_version: str = UNIVERSE_CONTRACT_SCHEMA_VERSION
     capability_identity: CapabilityIdentity | UnknownValue = UnknownValue.UNKNOWN
     capability_reference: CapabilityIdentity | UnknownValue = UnknownValue.UNKNOWN
-    maximum_concurrency: int | UnknownValue = UnknownValue.UNKNOWN
     access_cost: AccessCostClass = AccessCostClass.UNKNOWN
 
     def __post_init__(self) -> None:
@@ -1014,15 +1046,31 @@ class OperationProfile:
         object.__setattr__(self, "operation_identity", identity)
         if not isinstance(self.support_state, SupportState):
             raise TypeError("support_state must be a SupportState")
-        if isinstance(self.request_cost, RequestCostClass):
-            request_cost = self.request_cost
-        else:
-            request_cost = _decimal(self.request_cost, "request_cost")
-            if request_cost < Decimal("0"):
-                raise ValueError("request_cost must be non-negative")
-        object.__setattr__(self, "request_cost", request_cost)
-        if not isinstance(self.rate_limit, RateLimitMetadata):
-            raise TypeError("rate_limit must be RateLimitMetadata")
+        constraints = self.rate_limit_constraints
+        if not isinstance(constraints, tuple):
+            raise TypeError("rate_limit_constraints must be a tuple")
+        if not all(isinstance(item, RateLimitConstraint) for item in constraints):
+            raise TypeError("rate_limit_constraints must contain RateLimitConstraint values")
+        if self.support_state is SupportState.SUPPORTED and not constraints:
+            raise ValueError("supported operation profiles require rate_limit_constraints")
+        identities = tuple(item.identity for item in constraints)
+        if len(identities) != len(set(identities)):
+            raise ValueError("rate_limit_constraints must have unique constraint identities")
+        governance_keys = tuple(
+            (item.venue_identity, item.scope.value, item.bucket_id)
+            for item in constraints
+        )
+        if len(governance_keys) != len(set(governance_keys)):
+            raise ValueError("rate_limit_constraints contain incompatible duplicate bucket authorities")
+        for constraint in constraints:
+            if identity.venue is not UnknownValue.UNKNOWN and constraint.venue_identity != str(identity.venue).casefold():
+                raise ValueError("rate-limit venue identity conflicts with operation identity")
+            if constraint.operation_identity != identity.logical_operation:
+                raise ValueError("rate-limit operation identity conflicts with operation profile")
+        costs = {constraint.request_cost for constraint in constraints}
+        if len(costs) > 1:
+            raise ValueError("rate-limit constraints must use one request cost per attempt")
+        object.__setattr__(self, "rate_limit_constraints", tuple(sorted(constraints, key=lambda item: item.identity)))
         object.__setattr__(self, "timeout_policy_reference", _unknown_text(self.timeout_policy_reference, "timeout_policy_reference"))
         object.__setattr__(self, "retry_policy_reference", _unknown_text(self.retry_policy_reference, "retry_policy_reference"))
         if not isinstance(self.authentication_requirement, AuthenticationRequirement):
@@ -1033,18 +1081,20 @@ class OperationProfile:
             raise TypeError("capability_identity must be a CapabilityIdentity or unknown")
         if not isinstance(self.capability_reference, (CapabilityIdentity, UnknownValue)):
             raise TypeError("capability_reference must be a CapabilityIdentity or unknown")
+        capability = self.capability_identity if self.capability_identity is not UnknownValue.UNKNOWN else self.capability_reference
+        if capability is not UnknownValue.UNKNOWN:
+            if identity.venue is not UnknownValue.UNKNOWN and capability.venue != identity.venue:
+                raise ValueError("capability venue conflicts with operation identity")
+            if identity.market_type is not UnknownValue.UNKNOWN and capability.market_type is not identity.market_type:
+                raise ValueError("capability market type conflicts with operation identity")
+            if capability.metric != identity.logical_operation:
+                raise ValueError("capability metric conflicts with operation identity")
         if self.capability_identity is UnknownValue.UNKNOWN and self.capability_reference is not UnknownValue.UNKNOWN:
             object.__setattr__(self, "capability_identity", self.capability_reference)
         elif self.capability_reference is UnknownValue.UNKNOWN and self.capability_identity is not UnknownValue.UNKNOWN:
             object.__setattr__(self, "capability_reference", self.capability_identity)
         elif self.capability_identity != self.capability_reference:
             raise ValueError("capability_identity and capability_reference must match")
-        concurrency = self.maximum_concurrency
-        if concurrency is None or concurrency is UnknownValue.UNKNOWN or concurrency == UnknownValue.UNKNOWN.value:
-            concurrency = UnknownValue.UNKNOWN
-        elif isinstance(concurrency, bool) or not isinstance(concurrency, int) or concurrency <= 0:
-            raise ValueError("maximum_concurrency must be positive or unknown")
-        object.__setattr__(self, "maximum_concurrency", concurrency)
         if not isinstance(self.access_cost, AccessCostClass):
             raise TypeError("access_cost must be an AccessCostClass")
         if not isinstance(self.limitations, tuple) or any(not isinstance(item, str) or not item.strip() for item in self.limitations):
@@ -1053,7 +1103,20 @@ class OperationProfile:
 
     @property
     def request_weight(self) -> Decimal | UnknownValue:
-        return self.request_cost if isinstance(self.request_cost, Decimal) else UnknownValue.UNKNOWN
+        return self.request_cost
+
+    @property
+    def request_cost(self) -> Decimal | UnknownValue:
+        return self.rate_limit_constraints[0].request_cost if self.rate_limit_constraints else UnknownValue.UNKNOWN
+
+    @property
+    def maximum_concurrency(self) -> int | UnknownValue:
+        values = tuple(
+            constraint.maximum_concurrency
+            for constraint in self.rate_limit_constraints
+            if constraint.maximum_concurrency is not UnknownValue.UNKNOWN
+        )
+        return min(values) if values else UnknownValue.UNKNOWN
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1061,9 +1124,7 @@ class OperationProfile:
             "capability_identity": self.capability_identity.value if self.capability_identity is UnknownValue.UNKNOWN else self.capability_identity.to_dict(),
             "capability_reference": self.capability_reference.value if self.capability_reference is UnknownValue.UNKNOWN else self.capability_reference.to_dict(),
             "support_state": self.support_state.value,
-            "request_cost": self.request_cost.value if isinstance(self.request_cost, RequestCostClass) else _decimal_wire(self.request_cost),
-            "rate_limit": self.rate_limit.to_dict(),
-            "maximum_concurrency": self.maximum_concurrency.value if self.maximum_concurrency is UnknownValue.UNKNOWN else self.maximum_concurrency,
+            "rate_limit_constraints": [item.to_dict() for item in self.rate_limit_constraints],
             "timeout_policy_reference": self.timeout_policy_reference.value if self.timeout_policy_reference is UnknownValue.UNKNOWN else self.timeout_policy_reference,
             "retry_policy_reference": self.retry_policy_reference.value if self.retry_policy_reference is UnknownValue.UNKNOWN else self.retry_policy_reference,
             "authentication_requirement": self.authentication_requirement.value,
@@ -1079,21 +1140,18 @@ class OperationProfile:
 
     @classmethod
     def from_dict(cls, payload: Mapping[str, Any]) -> OperationProfile:
-        required = frozenset({"operation_identity", "support_state", "request_cost", "rate_limit", "timeout_policy_reference", "retry_policy_reference", "authentication_requirement", "parser_version", "schema_version", "limitations", "profile_schema_version"})
+        required = frozenset({"operation_identity", "support_state", "rate_limit_constraints", "timeout_policy_reference", "retry_policy_reference", "authentication_requirement", "parser_version", "schema_version", "limitations", "profile_schema_version"})
         fields = set(payload)
         missing = required - fields
-        unknown = fields - required - {"capability_identity", "capability_reference", "maximum_concurrency", "access_cost"}
+        unknown = fields - required - {"capability_identity", "capability_reference", "access_cost"}
         if missing:
             raise ValueError("operation profile payload is missing fields: " + ", ".join(sorted(missing)))
         if unknown:
             raise ValueError("operation profile payload has unknown fields: " + ", ".join(sorted(unknown)))
         if not isinstance(payload["limitations"], list):
             raise TypeError("serialized limitations must be a list")
-        request_cost = payload["request_cost"]
-        if request_cost in {item.value for item in RequestCostClass}:
-            request_cost = RequestCostClass(request_cost)
-        else:
-            request_cost = _parse_decimal_wire(request_cost, "request_cost")
+        if not isinstance(payload["rate_limit_constraints"], list):
+            raise TypeError("serialized rate_limit_constraints must be a list")
         capability = payload.get("capability_identity", payload.get("capability_reference", UnknownValue.UNKNOWN.value))
         capability_reference = payload.get("capability_reference", capability)
         operation_payload = payload["operation_identity"]
@@ -1107,9 +1165,7 @@ class OperationProfile:
             capability_identity=UnknownValue.UNKNOWN if capability == UnknownValue.UNKNOWN.value else CapabilityIdentity.from_dict(capability),
             capability_reference=UnknownValue.UNKNOWN if capability_reference == UnknownValue.UNKNOWN.value else CapabilityIdentity.from_dict(capability_reference),
             support_state=_enum(payload["support_state"], SupportState, "support_state"),
-            request_cost=request_cost,
-            rate_limit=RateLimitMetadata.from_dict(payload["rate_limit"]),
-            maximum_concurrency=payload.get("maximum_concurrency", UnknownValue.UNKNOWN),
+            rate_limit_constraints=tuple(RateLimitConstraint.from_dict(item) for item in payload["rate_limit_constraints"]),
             timeout_policy_reference=payload["timeout_policy_reference"],
             retry_policy_reference=payload["retry_policy_reference"],
             authentication_requirement=_enum(payload["authentication_requirement"], AuthenticationRequirement, "authentication_requirement"),
@@ -2208,6 +2264,9 @@ def _aggregate_candidate(
         if item.available_at > as_of:
             reasons.add(SelectionReason.FUTURE_EVIDENCE)
             continue
+        if not item.has_temporal_integrity:
+            reasons.add(SelectionReason.INVALID_NORMALIZATION_EVIDENCE)
+            continue
         state = _capability_state(capabilities, item.source_reference, key)
         if state is SupportState.UNSUPPORTED:
             reasons.add(SelectionReason.UNSUPPORTED_SOURCE)
@@ -2227,6 +2286,9 @@ def _aggregate_candidate(
             continue
         if item.window_semantics != configuration.required_turnover_window:
             reasons.add(SelectionReason.INCOMPATIBLE_WINDOW)
+            continue
+        if not item.has_complete_lineage:
+            reasons.add(SelectionReason.MISSING_LINEAGE)
             continue
         if not _observation_semantics_are_supported(item):
             reasons.add(SelectionReason.AMBIGUOUS_TURNOVER_SEMANTICS)
@@ -2269,6 +2331,8 @@ def _build_contribution_evidence(
         source_health = health.get(item.source_reference)
         if item.available_at > as_of:
             reasons.add(SelectionReason.FUTURE_EVIDENCE)
+        if not item.has_temporal_integrity:
+            reasons.add(SelectionReason.INVALID_NORMALIZATION_EVIDENCE)
         state = _capability_state(capabilities, item.source_reference, key)
         if state is SupportState.UNSUPPORTED:
             reasons.add(SelectionReason.UNSUPPORTED_SOURCE)
@@ -2282,7 +2346,9 @@ def _build_contribution_evidence(
             reasons.add(SelectionReason.STALE_TURNOVER)
         if item.window_semantics != configuration.required_turnover_window:
             reasons.add(SelectionReason.INCOMPATIBLE_WINDOW)
-        if not _observation_semantics_are_supported(item):
+        if not item.has_complete_lineage:
+            reasons.add(SelectionReason.MISSING_LINEAGE)
+        elif not _observation_semantics_are_supported(item):
             reasons.add(SelectionReason.AMBIGUOUS_TURNOVER_SEMANTICS)
         if item.normalized_quote_asset is not UnknownValue.UNKNOWN and item.normalized_quote_asset != key.quote_asset:
             reasons.add(SelectionReason.AMBIGUOUS_TURNOVER_SEMANTICS)
@@ -2310,11 +2376,11 @@ def _build_contribution_evidence(
 def _observation_semantics_are_supported(item: TurnoverObservation) -> bool:
     if item.native_semantic_type is NativeTurnoverSemantic.UNKNOWN:
         return False
-    if item.native_unit is UnknownValue.UNKNOWN:
+    if item.native_unit is UnknownValue.UNKNOWN or item.normalization_method is TurnoverNormalizationMethod.UNKNOWN:
         return False
-    if item.normalization_method is TurnoverNormalizationMethod.UNKNOWN:
+    if item.normalized_quote_notional is UnknownValue.UNKNOWN or item.normalized_quote_asset is UnknownValue.UNKNOWN:
         return False
-    if item.normalized_quote_notional is UnknownValue.UNKNOWN:
+    if item.normalized_quote_asset != item.logical_market_key.quote_asset:
         return False
     expected = {
         NativeTurnoverSemantic.QUOTE_NOTIONAL: UnitKind.QUOTE_NOTIONAL,
@@ -2327,18 +2393,60 @@ def _observation_semantics_are_supported(item: TurnoverObservation) -> bool:
         return (
             item.native_unit.quote_asset == item.logical_market_key.quote_asset
             and item.normalization_method is TurnoverNormalizationMethod.NATIVE_QUOTE_NOTIONAL
+            and _turnover_values_reconcile(item.native_value, item.normalized_quote_notional)
         )
+    price_valid = (
+        isinstance(item.price_reference, CanonicalQuantity)
+        and item.price_reference.unit.kind is UnitKind.PRICE
+        and item.price_reference.unit.base_asset == item.logical_market_key.base_asset
+        and item.price_reference.unit.quote_asset == item.logical_market_key.quote_asset
+        and item.price_reference.value > Decimal("0")
+        and item.price_event_time is not UnknownValue.UNKNOWN
+        and item.price_evidence_reference is not UnknownValue.UNKNOWN
+        and item.event_time <= item.price_event_time <= item.available_at
+    )
     if item.native_semantic_type is NativeTurnoverSemantic.BASE_QUANTITY:
         return (
             item.native_unit.base_asset == item.logical_market_key.base_asset
             and item.normalization_method is TurnoverNormalizationMethod.BASE_QUANTITY_TIMES_PRICE
+            and price_valid
+            and _turnover_values_reconcile(
+                item.native_value * item.price_reference.value,
+                item.normalized_quote_notional,
+            )
         )
-    if item.native_unit.instrument != item.instrument:
+    if item.native_unit.instrument != item.instrument or item.contract_specification is UnknownValue.UNKNOWN:
         return False
-    return item.normalization_method in {
-        TurnoverNormalizationMethod.CONTRACTS_TIMES_SPECIFICATION_AND_PRICE,
-        TurnoverNormalizationMethod.CONTRACTS_TIMES_QUOTE_SPECIFICATION,
-    }
+    if item.contract_specification.instrument != item.instrument:
+        return False
+    if item.normalization_method is TurnoverNormalizationMethod.CONTRACTS_TIMES_QUOTE_SPECIFICATION:
+        return (
+            item.contract_specification.value_per_contract.unit.kind is UnitKind.QUOTE_NOTIONAL
+            and item.price_reference is UnknownValue.UNKNOWN
+            and _turnover_values_reconcile(
+                item.native_value * item.contract_specification.value_per_contract.value,
+                item.normalized_quote_notional,
+            )
+        )
+    return (
+        item.normalization_method is TurnoverNormalizationMethod.CONTRACTS_TIMES_SPECIFICATION_AND_PRICE
+        and item.contract_specification.value_per_contract.unit.kind is UnitKind.BASE_ASSET_QUANTITY
+        and price_valid
+        and _turnover_values_reconcile(
+            item.native_value
+            * item.contract_specification.value_per_contract.value
+            * item.price_reference.value,
+            item.normalized_quote_notional,
+        )
+    )
+
+
+def _turnover_values_reconcile(expected: Decimal, actual: Decimal) -> bool:
+    tolerance = max(
+        TURNOVER_RECONCILIATION_ABSOLUTE_TOLERANCE,
+        abs(expected) * TURNOVER_RECONCILIATION_RELATIVE_TOLERANCE,
+    )
+    return abs(expected - actual) <= tolerance
 
 
 def _selection_time(

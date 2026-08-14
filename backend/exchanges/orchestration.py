@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Iterable
 
 from backend.domain.instrument import InstrumentIdentity
 from backend.domain.temporal import canonical_utc
+from backend.domain.universe import OperationIdentity
 from backend.exchanges.adapter import (
     ExchangeAdapter,
     MarketListResult,
@@ -16,7 +17,14 @@ from backend.exchanges.adapter import (
     TurnoverResult,
 )
 from backend.exchanges.failures import AdapterFailure, FailureCategory
-from backend.exchanges.policies import RequestContext, RetryExecutor, RetryPolicy
+from backend.exchanges.policies import (
+    OperationProfileResolutionError,
+    OperationProfileResolver,
+    RateLimitGovernor,
+    RequestContext,
+    ResolvedOperationPolicy,
+    RetryExecutor,
+)
 from backend.exchanges.safety import sanitize_text
 
 
@@ -76,7 +84,8 @@ class AsyncAdapterOrchestrator:
         max_concurrency: int,
         clock: Callable[[], datetime],
         retry_executor: RetryExecutor | None = None,
-        retry_policy: RetryPolicy | None = None,
+        profile_resolver: OperationProfileResolver | None = None,
+        rate_limit_governor: RateLimitGovernor | None = None,
     ) -> None:
         if isinstance(max_concurrency, bool) or not isinstance(max_concurrency, int) or max_concurrency <= 0:
             raise ValueError("max_concurrency must be a positive integer")
@@ -85,7 +94,17 @@ class AsyncAdapterOrchestrator:
         self._max_concurrency = max_concurrency
         self._clock = clock
         self._retry_executor = retry_executor
-        self._retry_policy = retry_policy
+        if profile_resolver is not None and not isinstance(profile_resolver, OperationProfileResolver):
+            raise TypeError("profile_resolver must be an OperationProfileResolver or null")
+        if rate_limit_governor is not None and not isinstance(rate_limit_governor, RateLimitGovernor):
+            raise TypeError("rate_limit_governor must implement RateLimitGovernor")
+        if profile_resolver is not None and retry_executor is None:
+            raise ValueError("profile-resolved execution requires RetryExecutor")
+        if profile_resolver is not None and rate_limit_governor is None:
+            raise ValueError("profile-resolved execution requires RateLimitGovernor")
+        self._profile_resolver = profile_resolver
+        self._rate_limit_governor = rate_limit_governor
+        self._operation_semaphores: dict[str, asyncio.Semaphore] = {}
 
     async def list_markets(
         self,
@@ -113,7 +132,8 @@ class AsyncAdapterOrchestrator:
                     entry.venue,
                     "fetch_turnover",
                     request_context,
-                    lambda: entry.adapter.fetch_turnover(request_context, instruments),
+                    lambda effective_context: entry.adapter.fetch_turnover(effective_context, instruments),
+                    adapter=entry.adapter,
                 )
 
         return tuple(await asyncio.gather(*(run(entry) for entry in entries)))
@@ -209,19 +229,52 @@ class AsyncAdapterOrchestrator:
                 if entry.identity_failure is not None:
                     return self._batch(entry.venue, operation, entry.identity_failure)
                 method = entry.adapter.list_markets
-                return await self._isolated_call(entry.venue, operation, context, lambda: method(context))
+                return await self._isolated_call(
+                    entry.venue,
+                    operation,
+                    context,
+                    lambda effective_context: method(effective_context),
+                    adapter=entry.adapter,
+                )
 
         return tuple(await asyncio.gather(*(run(entry) for entry in entries)))
+
+    def resolve_operation(
+        self,
+        adapter: ExchangeAdapter,
+        operation: str | OperationIdentity,
+    ) -> ResolvedOperationPolicy:
+        """Resolve static execution governance before a physical attempt."""
+
+        if self._profile_resolver is None:
+            raise OperationProfileResolutionError("no operation-profile resolver is configured")
+        if not isinstance(adapter, ExchangeAdapter):
+            raise TypeError("adapter must implement ExchangeAdapter")
+        venue = adapter.venue_identity().strip().casefold()
+        return self._profile_resolver.resolve(operation, adapter.operation_profiles(), venue=venue if isinstance(operation, str) else None)
 
     async def _isolated_call(
         self,
         venue: str,
         operation: str,
         context: RequestContext,
-        operation_callable: Callable[[], Awaitable[object]],
+        operation_callable: Callable[[RequestContext], Awaitable[object]],
+        *,
+        adapter: ExchangeAdapter | None = None,
     ) -> AdapterBatchResult:
         try:
-            result = await self._execute(operation_callable, context, venue=venue, operation=operation)
+            resolved_policy: ResolvedOperationPolicy | None = None
+            if self._profile_resolver is not None:
+                if adapter is None:
+                    raise OperationProfileResolutionError("adapter is required for profile resolution")
+                resolved_policy = self.resolve_operation(adapter, operation)
+            result = await self._execute(
+                operation_callable,
+                context,
+                venue=venue,
+                operation=operation,
+                resolved_policy=resolved_policy,
+            )
             result = self._validate_result(result, venue, operation, context)
             return self._batch(venue, operation, result)
         except asyncio.CancelledError:
@@ -256,36 +309,62 @@ class AsyncAdapterOrchestrator:
 
     async def _execute(
         self,
-        operation_callable: Callable[[], Awaitable[object]],
+        operation_callable: Callable[[RequestContext], Awaitable[object]],
         context: RequestContext,
         *,
         venue: str,
         operation: str,
+        resolved_policy: ResolvedOperationPolicy | None,
     ) -> object:
         now = canonical_utc(self._clock(), "now")
         if now is None:
             raise ValueError("clock must return a timestamp")
-        remaining = context.remaining(now)
+        effective_context = context
+        if resolved_policy is not None:
+            policy_deadline = now + resolved_policy.timeout_policy.total_operation_deadline
+            if policy_deadline < context.deadline:
+                effective_context = replace(context, deadline=policy_deadline)
+        remaining = effective_context.remaining(now)
         if remaining <= timedelta(0):
-            return self._failure(FailureCategory.TIMEOUT, venue, operation, context, "operation deadline expired")
+            return self._failure(FailureCategory.TIMEOUT, venue, operation, effective_context, "operation deadline expired")
+
         async def safe_operation() -> object:
             try:
-                return await operation_callable()
+                if resolved_policy is None:
+                    return await operation_callable(effective_context)
+                if self._rate_limit_governor is None:
+                    raise RuntimeError("resolved execution has no rate-limit governor")
+                concurrency = resolved_policy.maximum_concurrency
+                operation_limit = (
+                    min(self._max_concurrency, concurrency)
+                    if isinstance(concurrency, int)
+                    else self._max_concurrency
+                )
+                semaphore_key = resolved_policy.operation_identity.canonical_id
+                semaphore = self._operation_semaphores.get(semaphore_key)
+                if semaphore is None:
+                    semaphore = asyncio.Semaphore(operation_limit)
+                    self._operation_semaphores[semaphore_key] = semaphore
+                async with semaphore:
+                    await self._rate_limit_governor.acquire(resolved_policy, effective_context)
+                    return await operation_callable(effective_context)
             except asyncio.CancelledError:
                 raise
             except asyncio.TimeoutError:
-                return self._failure(FailureCategory.TIMEOUT, venue, operation, context, "operation attempt timed out")
+                return self._failure(FailureCategory.TIMEOUT, venue, operation, effective_context, "operation attempt timed out")
             except Exception as error:
-                return self._failure(FailureCategory.INTERNAL_ADAPTER_ERROR, venue, operation, context, str(error))
+                return self._failure(FailureCategory.INTERNAL_ADAPTER_ERROR, venue, operation, effective_context, str(error))
 
         try:
-            if self._retry_executor is None or self._retry_policy is None:
+            if resolved_policy is None:
                 return await asyncio.wait_for(safe_operation(), timeout=remaining.total_seconds())
+            if self._retry_executor is None:
+                raise RuntimeError("resolved execution has no retry executor")
             return await asyncio.wait_for(
                 self._retry_executor.execute(
                     safe_operation,
-                    context=context,
-                    policy=self._retry_policy,
+                    context=effective_context,
+                    policy=resolved_policy.retry_policy,
                     idempotent=True,
                     public=True,
                     venue=venue,
@@ -294,7 +373,7 @@ class AsyncAdapterOrchestrator:
                 timeout=remaining.total_seconds(),
             )
         except asyncio.TimeoutError:
-            return self._failure(FailureCategory.TIMEOUT, venue, operation, context, "operation deadline expired")
+            return self._failure(FailureCategory.TIMEOUT, venue, operation, effective_context, "operation deadline expired")
 
     def _failure(
         self,
